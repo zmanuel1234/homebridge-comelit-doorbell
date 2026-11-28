@@ -1,11 +1,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { ackWord, finWord, buildFrame, parseFrame } from '../dist/ctp.js';
-import { encodeCtppInit } from '../dist/protocol.js';
+import { ackWord, finWord, buildFrame, parseFrame } from '../src/ctp.js';
+import { encodeCtppInit } from '../src/protocol.js';
 import { hex, frames } from './helpers.js';
 
-const word = (s) => hex(s).readUInt32LE(0);
+const word = (s: string) => hex(s).readUInt32LE(0);
 
 test('ACK word for a received frame matches the captured ACKs', () => {
   assert.strictEqual(ackWord(word('3696 b4d7')), word('b696 d7b5')); // INVITE → our ACK
@@ -25,10 +25,11 @@ test('buildFrame reproduces the captured door-open request', () => {
 
 test('parseFrame reads flags, connection and opcode', () => {
   const f = parseFrame(frames.invite);
+  assert.ok(f);
   assert.strictEqual(f.flags, 0xc0);
   assert.deepStrictEqual([f.conn0, f.conn1, f.seq, f.ack], [0x36, 0x96, 0xb4, 0xd7]);
   assert.strictEqual(f.opcode, 0x0001);
-  assert.strictEqual(parseFrame(frames.busyRelease).body[2], 8);
+  assert.strictEqual(parseFrame(frames.busyRelease)?.body[2], 8);
 });
 
 test('encodeCtppInit reproduces the captured registration', () => {

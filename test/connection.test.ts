@@ -2,12 +2,14 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { ComelitIntercomPlatform } from '../dist/platform.js';
 import { FakeIntercom } from './fake-intercom.js';
-import { quietLog, fakeApi } from './helpers.js';
+import type { TestContext } from 'node:test';
+import { quietLog, fakeApi, testPlatform } from './helpers.js';
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function waitFor(cond, what, ms = 5000) {
+type IntercomOptions = ConstructorParameters<typeof FakeIntercom>[0];
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(cond: () => boolean, what: string, ms = 5000): Promise<void> {
   const end = Date.now() + ms;
   while (!cond()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
@@ -16,17 +18,17 @@ async function waitFor(cond, what, ms = 5000) {
 }
 
 /** A platform pointed at `port`, with 1 s reconnects; torn down after the test. */
-function platformFor(t, port, extra = {}) {
+function platformFor(t: TestContext, port: number, extra: Record<string, unknown> = {}) {
   const api = fakeApi();
   const log = quietLog();
-  const p = new ComelitIntercomPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', host: '127.0.0.1', port, token: 'secret', reconnectDelay: 1, ...extra }, api);
+  const p = testPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', host: '127.0.0.1', port, token: 'secret', reconnectDelay: 1, ...extra }, api);
   t.after(() => p.teardown());
-  const has = (re) => log.lines.some((l) => re.test(l));
-  const count = (re) => log.lines.filter((l) => re.test(l)).length;
+  const has = (re: RegExp) => log.lines.some((l) => re.test(l));
+  const count = (re: RegExp) => log.lines.filter((l) => re.test(l)).length;
   return { api, log, p, has, count };
 }
 
-async function intercom(t, options) {
+async function intercom(t: TestContext, options?: IntercomOptions) {
   const fake = await new FakeIntercom(options).start();
   t.after(() => fake.close());
   return fake;
@@ -39,7 +41,7 @@ test('start-up: connects, logs in, reads the configuration, registers for rings 
   assert.ok(has(/^I Comelit Intercom ready$/), 'ready');
   assert.deepStrictEqual(fake.opened, ['UAUT', 'UCFG', 'INFO', 'CTPP', 'CSPB']);
   assert.deepStrictEqual(fake.requests.map((r) => `${r.channel}:${r.msg.message}`), ['UAUT:access', 'UCFG:get-configuration', 'INFO:server-info']);
-  assert.strictEqual(fake.requests[0].msg['user-token'], 'secret');
+  assert.strictEqual(fake.requests[0]?.msg['user-token'], 'secret');
   assert.ok(fake.binary.some((b) => b.channel === 'CTPP'), 'the CTPP registration was sent');
   assert.ok(p.client?.connected && p.callHandler && p.vipListener, 'connected, with a call handler and listener');
   assert.deepStrictEqual([...api.registered].sort(), ['uuid:homebridge-comelit-intercom-doorbell', 'uuid:homebridge-comelit-intercom-lock-0'], 'the doorbell and the door\'s lock');

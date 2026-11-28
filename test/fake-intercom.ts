@@ -4,10 +4,26 @@
 // frames on the CTPP channel. It answers the plugin's start-up the way the author's kit does.
 
 import net from 'node:net';
-import { encodeChannelOpenResponse, encodeJsonMessage, encodeHeader } from '../dist/protocol.js';
+import { encodeChannelOpenResponse, encodeJsonMessage, encodeHeader } from '../src/protocol.js';
 
 const COMMAND = 0xabcd;
 const END = 0x01ef;
+
+/** A JSON message as the plugin sends it, or as the intercom answers. */
+type Message = Record<string, unknown> & { message?: unknown };
+
+/** How the fake answers a JSON request: undefined for the default answer, null for none, a Buffer to send raw. */
+type Answers = (msg: Message, channel: string) => Message | Buffer | null | undefined;
+
+/** One connection from the plugin: its channels by name and id, and the bytes not yet framed. */
+interface Connection {
+  socket: net.Socket;
+  ids: Map<string, number>;
+  names: Map<number, string>;
+  nextId: number;
+  rx: Buffer;
+  ctppInit: boolean;
+}
 
 /** A configuration as the Extender sends it: one apartment, one door, the entrance panel. */
 const intercomConfig = {
@@ -23,12 +39,23 @@ const intercomConfig = {
 };
 
 class FakeIntercom {
+  answers: Answers;
+  ctppAnswers: boolean;
+  connections: number;
+  readonly opened: string[];
+  readonly requests: Array<{ channel: string; msg: Message }>;
+  readonly binary: Array<{ channel: string; body: Buffer }>;
+  readonly sockets: Set<net.Socket>;
+  readonly server: net.Server;
+  port = 0;
+  last?: Connection;
+
   /**
    * `answers(msg, channel)`: the JSON answer to a request (default: 200, and the configuration
    * for get-configuration); return null for no answer, or a Buffer to send raw.
    * `ctppAnswers`: answer the CTPP registration (default true).
    */
-  constructor({ answers, ctppAnswers = true } = {}) {
+  constructor({ answers, ctppAnswers = true }: { answers?: Answers; ctppAnswers?: boolean } = {}) {
     this.answers = answers ?? (() => undefined);
     this.ctppAnswers = ctppAnswers;
     this.connections = 0;
@@ -40,14 +67,14 @@ class FakeIntercom {
   }
 
   async start() {
-    await new Promise((resolve) => this.server.listen(0, '127.0.0.1', resolve));
-    this.port = this.server.address().port;
+    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    this.port = (this.server.address() as net.AddressInfo).port;
     return this;
   }
 
   async close() {
     for (const s of this.sockets) s.destroy();
-    await new Promise((resolve) => this.server.close(resolve));
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
 
   /** Drops every connection, as an intercom that restarts. */
@@ -55,14 +82,14 @@ class FakeIntercom {
     for (const s of this.sockets) s.destroy();
   }
 
-  onConnection(socket) {
+  onConnection(socket: net.Socket): void {
     this.connections++;
     this.sockets.add(socket);
-    const conn = { socket, ids: new Map(), names: new Map(), nextId: 0x100, rx: Buffer.alloc(0), ctppInit: false };
+    const conn: Connection = { socket, ids: new Map(), names: new Map(), nextId: 0x100, rx: Buffer.alloc(0), ctppInit: false };
     this.last = conn;
     socket.on('close', () => this.sockets.delete(socket));
     socket.on('error', () => undefined);
-    socket.on('data', (chunk) => {
+    socket.on('data', (chunk: Buffer) => {
       conn.rx = Buffer.concat([conn.rx, chunk]);
       while (conn.rx.length >= 8) {
         const len = conn.rx.readUInt16LE(2);
@@ -75,7 +102,7 @@ class FakeIntercom {
     });
   }
 
-  onFrame(conn, id, body) {
+  onFrame(conn: Connection, id: number, body: Buffer): void {
     if (id === 0) {
       const type = body.readUInt16LE(0);
       if (type === COMMAND && body.readUInt16LE(2) === 1 && body.length >= 12) {
@@ -92,7 +119,7 @@ class FakeIntercom {
     }
     const channel = conn.names.get(id) ?? `#${id}`;
     if (body[0] === 0x7b) {
-      const msg = JSON.parse(body.toString('utf8'));
+      const msg = JSON.parse(body.toString('utf8')) as Message;
       this.requests.push({ channel, msg });
       let reply = this.answers(msg, channel);
       if (reply === undefined) {
@@ -114,25 +141,31 @@ class FakeIntercom {
   }
 
   /** Sends `body` on the channel `name` of the latest connection. */
-  sendOn(conn, name, body) {
-    const id = conn.ids.get(name);
+  sendOn(conn: Connection, name: string, body: Buffer): void {
+    const id = conn.ids.get(name) ?? 0;
     conn.socket.write(Buffer.concat([encodeHeader(body.length, id), body]));
   }
 
   /** The intercom closes channel `name` (as it sometimes does with CTPP). */
-  closeChannel(name) {
-    const conn = this.last;
+  closeChannel(name: string): void {
+    const conn = this.lastConnection();
     const body = Buffer.alloc(10);
     body.writeUInt16LE(END, 0);
     body.writeUInt16LE(3, 2);
     body.writeUInt32LE(2, 4);
-    body.writeUInt16LE(conn.ids.get(name), 8);
+    body.writeUInt16LE(conn.ids.get(name) ?? 0, 8);
     conn.socket.write(Buffer.concat([encodeHeader(body.length, 0), body]));
   }
 
   /** An unsolicited JSON message (a push) on a channel id nobody waits on. */
-  push(msg) {
-    this.last.socket.write(encodeJsonMessage(msg, 0x7777));
+  push(msg: Message): void {
+    this.lastConnection().socket.write(encodeJsonMessage(msg, 0x7777));
+  }
+
+  /** The latest connection (a test only pushes once the plugin is connected). */
+  lastConnection(): Connection {
+    if (!this.last) throw new Error('the plugin has not connected');
+    return this.last;
   }
 }
 

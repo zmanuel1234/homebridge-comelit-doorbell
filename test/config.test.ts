@@ -1,10 +1,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { resolveSettings, settingsWarnings } from '../dist/config.js';
+import { settingsWarnings } from '../src/config.js';
+import { settingsFrom as resolveSettings, type PluginSchema } from './helpers.js';
 import mod_fs from 'fs';
 import mod_path from 'path';
-import * as mod_config from '../dist/config.js';
+import * as mod_config from '../src/config.js';
 
 test('defaults', () => {
   const s = resolveSettings({ platform: 'ComelitIntercom', host: 'h', token: 't' });
@@ -44,7 +45,7 @@ test('explicit values', () => {
 
 test('warnings for settings that do not work together', () => {
   // settingsWarnings is imported at the top
-  const w = (c) => settingsWarnings(resolveSettings({ platform: 'x', ...c }));
+  const w = (c: Record<string, unknown>) => settingsWarnings(resolveSettings({ platform: 'x', ...c }));
   assert.strictEqual(w({}).length, 1 - 1);
   assert.match(w({ answerMode: 'answer-on-view' }).join(), /needs the doorbell camera/);
   assert.deepStrictEqual(w({ talkBack: true }), [], 'talk-back without the camera: no warning (on by default)');
@@ -123,9 +124,9 @@ test('camera, talkBack and registerPush accept true/false as text (beta.26)', ()
 test('the settings screen shows every setting exactly once, and the README documents each (beta.29)', () => {
   const fs = mod_fs;
   const path = mod_path;
-  const schema = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'config.schema.json'), 'utf8'));
+  const schema = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'config.schema.json'), 'utf8')) as PluginSchema;
   const keys = Object.keys(schema.schema.properties);
-  const shown = schema.layout.flatMap((s) => s.items.map((i) => (typeof i === 'string' ? i : i.key)));
+  const shown = schema.layout.flatMap((s) => (s.items ?? []).map((i) => (typeof i === 'string' ? i : i.key)));
   assert.deepStrictEqual([...shown].sort(), [...keys].sort());
   assert.strictEqual(new Set(shown).size, shown.length);
   const readme = fs.readFileSync(path.join(import.meta.dirname, '..', 'README.md'), 'utf8');
@@ -243,12 +244,13 @@ test('offline sensor: off by default, on with true or "true" (2.8.0-beta.2)', ()
 test('settings form: the actuators list has its rows and an Add button (#59, 2.8.2)', () => {
   // Listed by bare key, Homebridge's form showed the section's title and note but no rows and no
   // Add button; an array needs its items spelled out in the layout.
-  const schema = JSON.parse(mod_fs.readFileSync(mod_path.join(import.meta.dirname, '..', 'config.schema.json'), 'utf8'));
-  const found = [];
-  const walk = (x) => {
+  const schema = JSON.parse(mod_fs.readFileSync(mod_path.join(import.meta.dirname, '..', 'config.schema.json'), 'utf8')) as PluginSchema;
+  const found: unknown[] = [];
+  const walk = (x: unknown): void => {
     if (Array.isArray(x)) x.forEach(walk);
     else if (x && typeof x === 'object') {
-      if (Array.isArray(x.items)) for (const i of x.items) if (i === 'actuators' || i?.key === 'actuators') found.push(i);
+      const items = (x as { items?: unknown }).items;
+      if (Array.isArray(items)) for (const i of items as unknown[]) if (i === 'actuators' || (i as { key?: unknown } | null)?.key === 'actuators') found.push(i);
       Object.values(x).forEach(walk);
     }
   };

@@ -1,19 +1,27 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { parseRtp, buildRtp, H264Depacketizer, KeyframeCache, nalType } from '../dist/media.js';
+import { parseRtp, buildRtp, H264Depacketizer, KeyframeCache, nalType, type RtpPacket } from '../src/media.js';
 import mod_fs from 'fs';
 import mod_os from 'os';
 import mod_path from 'path';
-import * as mod_camera from '../dist/camera.js';
+import * as mod_camera from '../src/camera.js';
 import mod_package_json from '../package.json' with { type: 'json' };
 import * as mod_helpers from './helpers.js';
-import * as mod_media from '../dist/media.js';
+import * as mod_media from '../src/media.js';
 
-const rtp = (seq, payload, pt = 96) => buildRtp({ marker: false, payloadType: pt, sequence: seq, timestamp: 0, ssrc: 1 }, Buffer.from(payload));
+const rtp = (seq: number, payload: number[], pt = 96) => buildRtp({ marker: false, payloadType: pt, sequence: seq, timestamp: 0, ssrc: 1 }, Buffer.from(payload));
+
+/** An RTP packet as the depacketizer gets it (the test fails if it can't be read). */
+function packet(seq: number, payload: number[]): RtpPacket {
+  const parsed = parseRtp(rtp(seq, payload));
+  assert.ok(parsed, 'a readable RTP packet');
+  return parsed;
+}
 
 test('RTP round trip', () => {
   const p = parseRtp(rtp(7, [1, 2, 3], 8));
+  assert.ok(p);
   assert.strictEqual(p.payloadType, 8);
   assert.strictEqual(p.sequence, 7);
   assert.deepStrictEqual([...p.payload], [1, 2, 3]);
@@ -22,24 +30,24 @@ test('RTP round trip', () => {
 
 test('H.264: single NAL, STAP-A and FU-A become Annex-B units', () => {
   const d = new H264Depacketizer();
-  assert.deepStrictEqual(d.push(parseRtp(rtp(1, [0x41, 0xaa]))), [Buffer.from([0, 0, 0, 1, 0x41, 0xaa])]);
-  const stap = d.push(parseRtp(rtp(2, [0x18, 0, 2, 0x67, 0x01, 0, 2, 0x68, 0x02])));
+  assert.deepStrictEqual(d.push(packet(1, [0x41, 0xaa])), [Buffer.from([0, 0, 0, 1, 0x41, 0xaa])]);
+  const stap = d.push(packet(2, [0x18, 0, 2, 0x67, 0x01, 0, 2, 0x68, 0x02]));
   assert.deepStrictEqual(stap, [Buffer.from([0, 0, 0, 1, 0x67, 0x01]), Buffer.from([0, 0, 0, 1, 0x68, 0x02])]);
-  assert.deepStrictEqual(d.push(parseRtp(rtp(3, [0x7c, 0x85, 0x10]))), []);
-  assert.deepStrictEqual(d.push(parseRtp(rtp(4, [0x7c, 0x05, 0x11]))), []);
-  assert.deepStrictEqual(d.push(parseRtp(rtp(5, [0x7c, 0x45, 0x12]))), [Buffer.from([0, 0, 0, 1, 0x65, 0x10, 0x11, 0x12])]);
+  assert.deepStrictEqual(d.push(packet(3, [0x7c, 0x85, 0x10])), []);
+  assert.deepStrictEqual(d.push(packet(4, [0x7c, 0x05, 0x11])), []);
+  assert.deepStrictEqual(d.push(packet(5, [0x7c, 0x45, 0x12])), [Buffer.from([0, 0, 0, 1, 0x65, 0x10, 0x11, 0x12])]);
 });
 
 test('H.264: a lost FU-A fragment drops the unit', () => {
   const d = new H264Depacketizer();
-  d.push(parseRtp(rtp(10, [0x7c, 0x85, 0x10])));
-  assert.deepStrictEqual(d.push(parseRtp(rtp(12, [0x7c, 0x45, 0x12]))), []);
+  d.push(packet(10, [0x7c, 0x85, 0x10]));
+  assert.deepStrictEqual(d.push(packet(12, [0x7c, 0x45, 0x12])), []);
 });
 
 test('keyframe cache keeps SPS, PPS and the latest keyframe', () => {
   const k = new KeyframeCache();
   k.leftoverGapMs = 0; // the old-picture check has its own tests
-  const u = (b) => Buffer.from([0, 0, 0, 1, ...b]);
+  const u = (b: number[]) => Buffer.from([0, 0, 0, 1, ...b]);
   assert.strictEqual(k.keyframe(), undefined);
   [u([0x67, 1]), u([0x68, 2]), u([0x65, 3]), u([0x65, 4]), u([0x41, 5]), u([0x65, 6])].forEach((x) => k.push(x));
   assert.deepStrictEqual(k.keyframe(), Buffer.concat([u([0x67, 1]), u([0x68, 2]), u([0x65, 6])]));
@@ -66,7 +74,7 @@ test('the built-in still picture ships with the package and ffmpeg is found in k
 test('an old keyframe is not used', async () => {
   const k = new KeyframeCache();
   k.leftoverGapMs = 0; // the old-picture check has its own tests
-  const u = (b) => Buffer.from([0, 0, 0, 1, ...b]);
+  const u = (b: number[]) => Buffer.from([0, 0, 0, 1, ...b]);
   [u([0x67]), u([0x68]), u([0x65])].forEach((x) => k.push(x));
   assert.ok(k.keyframe(1000));
   await new Promise((r) => setTimeout(r, 30));
@@ -95,8 +103,8 @@ test('a snapshotImage that does not exist falls back to the built-in picture, wi
   const { DoorbellCamera, DEFAULT_STILL } = mod_camera;
   const { quietLog } = mod_helpers;
   const log = quietLog();
-  const self = { settings: { snapshotImage: '/nonexistent/doorbell.jpg' }, log, warnedMissingImage: false };
-  const pick = DoorbellCamera.prototype.placeholderPath;
+  const self: { settings: { snapshotImage: string }; log: typeof log; warnedMissingImage: boolean } = { settings: { snapshotImage: '/nonexistent/doorbell.jpg' }, log, warnedMissingImage: false };
+  const pick = mod_helpers.internals<{ placeholderPath(this: unknown): Promise<string> }>(DoorbellCamera.prototype).placeholderPath;
   assert.strictEqual(await pick.call(self), DEFAULT_STILL);
   assert.strictEqual(await pick.call(self), DEFAULT_STILL);
   assert.strictEqual(log.lines.filter((l) => /not found/.test(l)).length, 1);
@@ -115,7 +123,7 @@ test('parseSps reads the picture size (SPS made by x264)', () => {
   };
   for (const [hex, [w, h, p]] of Object.entries(cases)) {
     const s = parseSps(Buffer.from(hex, 'hex'));
-    assert.deepStrictEqual([s.width, s.height, s.profile], [w, h, p], hex);
+    assert.deepStrictEqual([s?.width, s?.height, s?.profile], [w, h, p], hex);
   }
   assert.strictEqual(parseSps(Buffer.from('0000000165888000', 'hex')), undefined, 'not an SPS');
   assert.strictEqual(parseSps(Buffer.from('0000000167', 'hex')), undefined, 'too short');
@@ -155,7 +163,7 @@ test('the 6741W video: its SPS reads as 640x240, and the ffmpeg arguments handle
   const { videoArgs, LIVE_INPUT } = mod_camera;
   // SPS from a real call (2026-11-08); its timing says 1,200,000 fps.
   const s = parseSps(Buffer.from('000000016742001fe90140fd00b1021280', 'hex'));
-  assert.deepStrictEqual([s.width, s.height, s.profile], [640, 240, 66]);
+  assert.deepStrictEqual([s?.width, s?.height, s?.profile], [640, 240, 66]);
   const v = videoArgs({ width: 1280, height: 720, fps: 16, bitrate: 299, pt: 99, ssrc: 5, srtp: Buffer.alloc(30), address: 'a', port: 1, mtu: 1316, codec: 'libx264' });
   // arrival time instead of the SPS's timing, and showing from the first keyframe
   const i = v.indexOf(LIVE_INPUT[0]);
@@ -176,22 +184,22 @@ test('the last visitor picture is the call\'s first keyframe, not its last', () 
   const k = new KeyframeCache();
   k.leftoverGapMs = 0; // the old-picture check has its own tests
   // keyframes (type 5) of a realistic size: a few bytes would be an empty (black) picture
-  const u = (type, tag) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(type === 5 ? 2100 : 0), Buffer.from([tag])]);
+  const u = (type: number, tag: number) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(type === 5 ? 2100 : 0), Buffer.from([tag])]);
   const call = {};
   k.newCall(call);
   for (const [t, tag] of [[7, 1], [8, 1], [5, 1], [1, 1], [1, 2], [7, 2], [8, 2], [5, 2], [1, 3]]) {
     k.push(u(t, tag));
   }
-  assert.strictEqual(k.visitor().at(-1), 1, 'first keyframe of the call');
-  assert.strictEqual(k.keyframe().at(-1), 2, 'live views still join at the latest keyframe');
+  assert.strictEqual(k.visitor()?.at(-1), 1, 'first keyframe of the call');
+  assert.strictEqual(k.keyframe()?.at(-1), 2, 'live views still join at the latest keyframe');
   k.newCall(call); // the same call viewed again: keep its picture
   k.push(u(5, 3));
   k.push(u(1, 4));
-  assert.strictEqual(k.visitor().at(-1), 1);
+  assert.strictEqual(k.visitor()?.at(-1), 1);
   k.newCall({}); // a new call: its first keyframe
   k.push(u(5, 4));
   k.push(u(1, 5));
-  assert.strictEqual(k.visitor().at(-1), 4);
+  assert.strictEqual(k.visitor()?.at(-1), 4);
   assert.strictEqual(k.visitor(-1), undefined, 'too old');
 });
 
@@ -200,7 +208,7 @@ test("a new call doesn't start from the previous call's keyframe", () => {
   const k = new KeyframeCache();
   k.leftoverGapMs = 0; // the old-picture check has its own tests
   // keyframes (type 5) of a realistic size: a few bytes would be an empty (black) picture
-  const u = (type, tag) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(type === 5 ? 2100 : 0), Buffer.from([tag])]);
+  const u = (type: number, tag: number) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(type === 5 ? 2100 : 0), Buffer.from([tag])]);
   k.newCall({});
   for (const [t, tag] of [[7, 1], [8, 1], [5, 1], [1, 1]]) {
     k.push(u(t, tag));
@@ -208,23 +216,23 @@ test("a new call doesn't start from the previous call's keyframe", () => {
   assert.ok(k.keyframe(10_000), 'within the call');
   k.newCall({}); // the next ring, seconds later
   assert.strictEqual(k.keyframe(10_000), undefined, 'not the old call\'s keyframe');
-  assert.strictEqual(k.visitor().at(-1), 1, 'the last visitor picture is kept');
+  assert.strictEqual(k.visitor()?.at(-1), 1, 'the last visitor picture is kept');
 });
 
 test('an empty (black) keyframe is not taken as the visitor picture; the next real one is (2.1.1)', () => {
   const { KeyframeCache, MIN_PICTURE_BYTES } = mod_media;
   const k = new KeyframeCache();
   k.leftoverGapMs = 0; // the old-picture check has its own tests
-  const empty = [];
+  const empty: number[] = [];
   k.onEmptyKeyframe = (b) => empty.push(b);
-  const unit = (type, size, tag) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(size), Buffer.from([tag])]);
+  const unit = (type: number, size: number, tag: number) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(size), Buffer.from([tag])]);
   k.newCall({});
   for (const u of [unit(7, 0, 1), unit(8, 0, 1), unit(5, 1000, 1), unit(1, 0, 1)]) k.push(u);
   assert.strictEqual(k.visitor(), undefined, 'a 1 KB keyframe is no picture');
   assert.strictEqual(empty.length, 1);
   assert.ok(empty[0] < MIN_PICTURE_BYTES);
   for (const u of [unit(5, 1500, 2), unit(5, 1500, 3), unit(1, 0, 2)]) k.push(u); // two slices: 3 KB
-  assert.strictEqual(k.visitor().at(-1), 3, 'the next real keyframe, all its slices');
+  assert.strictEqual(k.visitor()?.at(-1), 3, 'the next real keyframe, all its slices');
   assert.strictEqual(empty.length, 1);
 });
 
@@ -232,9 +240,9 @@ test("the intercom's old picture: a keyframe followed by another within 2 s is s
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { KeyframeCache, LEFTOVER_GAP_MS } = mod_media;
   const k = new KeyframeCache();
-  const u = (type, tag) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(type === 5 ? 2100 : 0), Buffer.from([tag])]);
-  const skipped = [];
-  const taken = [];
+  const u = (type: number, tag: number) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(type === 5 ? 2100 : 0), Buffer.from([tag])]);
+  const skipped: unknown[][] = [];
+  const taken: unknown[] = [];
   k.onLeftover = (frame, gap) => skipped.push([frame.at(-1), gap]);
   k.onVisitor = (frame) => taken.push(frame.at(-1));
   k.newCall({});
@@ -244,25 +252,25 @@ test("the intercom's old picture: a keyframe followed by another within 2 s is s
   for (const [ty, tag] of [[7, 2], [8, 2], [5, 2], [1, 2]]) k.push(u(ty, tag));
   assert.deepStrictEqual(skipped, [[1, 1000]]);
   assert.deepStrictEqual(taken, [2]);
-  assert.strictEqual(k.visitor().at(-1), 2);
+  assert.strictEqual(k.visitor()?.at(-1), 2);
   t.mock.timers.tick(3000);
   for (const [ty, tag] of [[5, 3], [1, 3]]) k.push(u(ty, tag));
-  assert.strictEqual(k.visitor().at(-1), 2, 'later keyframes change nothing');
+  assert.strictEqual(k.visitor()?.at(-1), 2, 'later keyframes change nothing');
 
   // No second keyframe in time: the first one after all.
   k.newCall({});
   for (const [ty, tag] of [[7, 4], [8, 4], [5, 4], [1, 4]]) k.push(u(ty, tag));
   t.mock.timers.tick(LEFTOVER_GAP_MS);
-  assert.strictEqual(k.visitor().at(-1), 4);
+  assert.strictEqual(k.visitor()?.at(-1), 4);
   t.mock.timers.tick(2000);
   for (const [ty, tag] of [[5, 5], [1, 5]]) k.push(u(ty, tag));
-  assert.strictEqual(k.visitor().at(-1), 4);
+  assert.strictEqual(k.visitor()?.at(-1), 4);
 
   // The video stops (the preview ends) before the time is up: the first one, at once.
   k.newCall({});
   for (const [ty, tag] of [[7, 6], [8, 6], [5, 6], [1, 6]]) k.push(u(ty, tag));
   k.settle();
-  assert.strictEqual(k.visitor().at(-1), 6);
+  assert.strictEqual(k.visitor()?.at(-1), 6);
   assert.strictEqual(skipped.length, 1);
 });
 
@@ -270,24 +278,24 @@ test("the intercom's old picture: an empty (black) keyframe doesn't count as the
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { KeyframeCache } = mod_media;
   const k = new KeyframeCache();
-  const unit = (type, size, tag) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(size), Buffer.from([tag])]);
+  const unit = (type: number, size: number, tag: number) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(size), Buffer.from([tag])]);
   k.newCall({});
   for (const x of [unit(7, 0, 1), unit(8, 0, 1), unit(5, 1000, 1), unit(1, 0, 1)]) k.push(x); // black
   t.mock.timers.tick(1000);
   for (const x of [unit(5, 3000, 2), unit(1, 0, 2)]) k.push(x); // the real picture 1 s later
-  assert.strictEqual(k.visitor().at(-1), 2, 'taken at once: only the very first keyframe can be the old picture (review)');
+  assert.strictEqual(k.visitor()?.at(-1), 2, 'taken at once: only the very first keyframe can be the old picture (review)');
 });
 
 test("the intercom's old picture: a candidate left pending by the previous call is kept, but doesn't answer this ring's picture requests (2.3.3 review)", (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { KeyframeCache } = mod_media;
   const k = new KeyframeCache();
-  const u = (type, tag) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(type === 5 ? 2100 : 0), Buffer.from([tag])]);
-  const calls = [];
+  const u = (type: number, tag: number) => Buffer.concat([Buffer.from([0, 0, 0, 1, type]), Buffer.alloc(type === 5 ? 2100 : 0), Buffer.from([tag])]);
+  const calls: unknown[][] = [];
   k.onVisitor = (frame, at, late) => calls.push([frame.at(-1), late]);
   k.newCall({});
   for (const [ty, tag] of [[7, 1], [8, 1], [5, 1], [1, 1]]) k.push(u(ty, tag));
   k.newCall({}); // the next call's video before the 2 s were up
   assert.deepStrictEqual(calls, [[1, true]]);
-  assert.strictEqual(k.visitor().at(-1), 1);
+  assert.strictEqual(k.visitor()?.at(-1), 1);
 });

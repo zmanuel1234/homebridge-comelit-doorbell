@@ -5,15 +5,16 @@ import test from 'node:test';
 import assert from 'node:assert';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { readBackup, parseUsersCfg, untar, MAX_BACKUP_BYTES } from '../dist/backup.js';
+import { readBackup, parseUsersCfg, untar, MAX_BACKUP_BYTES } from '../src/backup.js';
 import mod_child_process from 'node:child_process';
 import mod_fs from 'node:fs';
+import { uiMessage, type UiReply } from './helpers.js';
 
 const TOKEN_A = '0123456789abcdef0123456789abcdef';
 const TOKEN_B = 'fedcba9876543210fedcba9876543210';
 
 /** A row as the intercom writes it (same fields and layout as a real users.cfg). */
-const row = (n, { type = 2, status = 0, desc = '', token = '', email = '', code = '' } = {}) =>
+const row = (n: number, { type = 2, status = 0, desc = '', token = '', email = '', code = '' }: { type?: number; status?: number; desc?: string; token?: string; email?: string; code?: string } = {}) =>
   `mspUsersMap.0.${n} = 4:2:${type} 5:2:${status} 6:4:"${desc}" 7:2:2 8:2:0 9:4:"${token}" 10:4:"" 11:4:"${email}" 12:4:"" 13:2:0 14:4:"" 15:2:0 16:2:0 17:4:"" 18:4:"${code}" 19:2:2 20:4:"" 21:2:0 22:4:"" `;
 
 const USERS_CFG = [
@@ -26,8 +27,8 @@ const USERS_CFG = [
 ].join('\n');
 
 /** A minimal ustar archive, like the intercom's. */
-function tar(files) {
-  const blocks = [];
+function tar(files: Array<[string, Buffer]>): Buffer {
+  const blocks: Buffer[] = [];
   for (const [name, data] of files) {
     const h = Buffer.alloc(512);
     h.write(name, 0, 'latin1');
@@ -67,7 +68,7 @@ test('backup: never returns activation codes or email addresses', () => {
   for (const secret of ['abcde12345', 'zyxwv98765', 'someone@example.com', 'other@example.com']) {
     assert.ok(!json.includes(secret), secret);
   }
-  assert.deepStrictEqual(Object.keys(readBackup(backupFile())[0]).sort(), ['activated', 'description', 'row', 'token']);
+  assert.deepStrictEqual(Object.keys(readBackup(backupFile())[0] ?? {}).sort(), ['activated', 'description', 'row', 'token']);
 });
 
 test('backup: also a plain .tar, users.cfg not compressed, or users.cfg on its own', () => {
@@ -97,8 +98,8 @@ test('backup: users.cfg lines with odd spacing or quotes inside a description', 
     { row: 7, description: 'Anna\'s "phone"', activated: true, token: TOKEN_B },
   ]);
   assert.strictEqual(parseUsersCfg(`mspUsersMap.0.1 = 9:4:"${TOKEN_A}"\nmspUsersMap.1.1 = 9:4:"${TOKEN_B}"`).length, 1, 'a row is listed once');
-  assert.strictEqual(readBackup(Buffer.from(`mspUsersMap.0.2 = 6:4:"Café" 9:4:"${TOKEN_A}"`, 'utf8'))[0].description, 'Café', 'UTF-8');
-  assert.strictEqual(readBackup(Buffer.from(`mspUsersMap.0.2 = 6:4:"Café" 9:4:"${TOKEN_A}"`, 'latin1'))[0].description, 'Café', 'Latin-1');
+  assert.strictEqual(readBackup(Buffer.from(`mspUsersMap.0.2 = 6:4:"Café" 9:4:"${TOKEN_A}"`, 'utf8'))[0]?.description, 'Café', 'UTF-8');
+  assert.strictEqual(readBackup(Buffer.from(`mspUsersMap.0.2 = 6:4:"Café" 9:4:"${TOKEN_A}"`, 'latin1'))[0]?.description, 'Café', 'Latin-1');
   assert.deepStrictEqual(parseUsersCfg('mspUsersMap.0.1 = 9:4:"short"'), [], 'not a token');
   assert.deepStrictEqual(untar(Buffer.from('not a tar archive'.repeat(40))).size, 0);
 });
@@ -106,15 +107,18 @@ test('backup: users.cfg lines with odd spacing or quotes inside a description', 
 test('settings page server: /backup reads an uploaded backup, and explains a wrong file', async () => {
   const { fork } = mod_child_process;
   const child = fork(path.join(import.meta.dirname, '..', 'dist', 'homebridge-ui', 'server.js'), [], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-  const replies = new Map();
-  child.on('message', (m) => m.action === 'response' && replies.get(m.payload.requestId)?.(m.payload));
-  const ask = (requestId, body) =>
-    new Promise((resolve) => {
+  const replies = new Map<number | undefined, (reply: UiReply) => void>();
+  child.on('message', (raw) => {
+    const m = uiMessage(raw);
+    if (m.action === 'response') replies.get(m.payload.requestId)?.(m.payload);
+  });
+  const ask = (requestId: number, body: unknown) =>
+    new Promise<UiReply>((resolve) => {
       replies.set(requestId, resolve);
       child.send({ action: 'request', requestId, path: '/backup', body });
     });
   try {
-    await new Promise((r) => child.on('message', (m) => m.action === 'ready' && r()));
+    await new Promise<void>((r) => child.on('message', (m) => uiMessage(m).action === 'ready' && r()));
     const ok = await ask(1, { data: backupFile().toString('base64') });
     assert.strictEqual(ok.success, true);
     assert.deepStrictEqual(ok.data, expected);

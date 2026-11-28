@@ -2,34 +2,62 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { EventEmitter } from 'events';
 import { spawnSync } from 'child_process';
-import { FlvWriter, Mp4Splitter, PREBUFFER_MS, RingFeeder, RingRecorder, RingSource, recordingArgs, spawnFfmpeg } from '../dist/recording.js';
-import { DoorbellCamera } from '../dist/camera.js';
-import { callHandlerMode, resolveSettings, settingsWarnings } from '../dist/config.js';
-import { quietLog } from './helpers.js';
+import { FlvWriter, Mp4Splitter, PREBUFFER_MS, RingFeeder, RingRecorder, RingSource, recordingArgs, spawnFfmpeg } from '../src/recording.js';
+import { DoorbellCamera } from '../src/camera.js';
+import { callHandlerMode, settingsWarnings } from '../src/config.js';
+import { fake, internals, quietLog, settingsFrom as resolveSettings } from './helpers.js';
+import type { API, CameraRecordingConfiguration, Logging, PlatformAccessory as PlatformAccessoryClass } from 'homebridge';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import mod_path from 'path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 
-const hap = require('@homebridge/hap-nodejs');
+const hap = require('@homebridge/hap-nodejs') as API['hap'];
+
+/** A call as the recorder keys it: any object; the tests often name one with a string. */
+const asCall = (name: string): object => fake<object>(name);
+
+/** A camera on a fake API. */
+const newCamera = (recording: unknown) =>
+  new DoorbellCamera(fake<API>({ hap }), quietLog(), resolveSettings({ camera: true, recording, host: 'h', token: 't' }), () => undefined);
+
+/** An FLV tag: its type (8 sound, 9 video), its time in ms, and its data. */
+interface FlvTag {
+  type: number | undefined;
+  ms: number;
+  data: Buffer;
+}
+
+/** An ffmpeg process, faked: what was written to it, and how it ended. */
+type FakeProcess = EventEmitter & {
+  exitCode: number | null;
+  signalCode: string | null;
+  stdin: { written: Buffer[]; ended: boolean; writable: boolean; write(b: Buffer): boolean; end(): void; destroy(): void };
+  stdout: EventEmitter & { end?: () => void };
+  kill(): void;
+};
+
+/** The spawn function the recorder takes, from one that returns a fake process. */
+const spawnWith = (f: (what: string, args: string[]) => FakeProcess) => f as unknown as (what: string, args: string[]) => ChildProcessWithoutNullStreams;
 const P = PREBUFFER_MS; // every recording starts with this much of its first picture held still
 
 /** The tags of an FLV stream: type (8 sound, 9 video), time in ms, and the data. */
-function flvTags(buffers) {
+function flvTags(buffers: Buffer[]): FlvTag[] {
   const b = Buffer.concat(buffers);
-  const tags = [];
+  const tags: FlvTag[] = [];
   for (let i = 13; i + 11 <= b.length;) {
     const size = b.readUIntBE(i + 1, 3);
-    const ms = b.readUIntBE(i + 4, 3) | (b[i + 7] << 24);
+    const ms = b.readUIntBE(i + 4, 3) | ((b[i + 7] ?? 0) << 24);
     tags.push({ type: b[i], ms, data: b.subarray(i + 11, i + 11 + size) });
     i += 11 + size + 4;
   }
   return tags;
 }
-const videoTags = (buffers) => flvTags(buffers).filter((t) => t.type === 9);
-const soundBytes = (buffers) => flvTags(buffers).filter((t) => t.type === 8).reduce((n, t) => n + t.data.length - 1, 0);
+const videoTags = (buffers: Buffer[]) => flvTags(buffers).filter((t) => t.type === 9);
+const soundBytes = (buffers: Buffer[]) => flvTags(buffers).filter((t) => t.type === 8).reduce((n, t) => n + t.data.length - 1, 0);
 
-const box = (type, size = 16) => {
+const box = (type: string, size = 16) => {
   const b = Buffer.alloc(size, 0);
   b.writeUInt32BE(size, 0);
   b.write(type, 4, 'latin1');
@@ -37,7 +65,7 @@ const box = (type, size = 16) => {
 };
 
 // HomeKit's choice, as a hub sends it: 1280x720 15 fps, high profile, level 4.0, fragments of 4 s.
-const configuration = (audio = {}) => ({
+const configuration = (audio: Record<string, unknown> = {}) => fake<CameraRecordingConfiguration>({
   prebufferLength: 4000,
   mediaContainerConfiguration: { type: 0, fragmentLength: 4000 },
   videoCodec: { type: 0, parameters: { profile: 2, level: 2, bitRate: 800, iFrameInterval: 4000 }, resolution: [1280, 720, 15] },
@@ -45,17 +73,17 @@ const configuration = (audio = {}) => ({
 });
 
 // Video units as the depacketizer gives them: a start code, then the NAL unit.
-const nal = (...bytes) => Buffer.from([0, 0, 0, 1, ...bytes]);
+const nal = (...bytes: number[]) => Buffer.from([0, 0, 0, 1, ...bytes]);
 const sps = nal(0x67, 1, 2);
 const pps = nal(0x68, 3);
 // Slices that start a frame (first_mb_in_slice 0: the top bit of the byte after the header).
-const idr = (size) => Buffer.concat([nal(0x65, 0x88), Buffer.alloc(size - 6, 7)]);
+const idr = (size: number) => Buffer.concat([nal(0x65, 0x88), Buffer.alloc(size - 6, 7)]);
 const p = nal(0x41, 0x81);
 
-function fakeProcess() {
-  const proc = new EventEmitter();
+function fakeProcess(): FakeProcess {
+  const proc = new EventEmitter() as FakeProcess;
   proc.exitCode = null;
-  proc.stdin = { written: [], ended: false, write(b) { proc.stdin.written.push(b); return true; }, end() { proc.stdin.ended = true; }, destroy() {} };
+  proc.stdin = { written: [], ended: false, writable: false, write(b: Buffer) { proc.stdin.written.push(b); return true; }, end() { proc.stdin.ended = true; }, destroy() {} };
   proc.signalCode = null;
   proc.stdin = Object.assign(proc.stdin, { writable: true });
   proc.stdout = new EventEmitter();
@@ -69,16 +97,16 @@ function fakeProcess() {
   return proc;
 }
 
-function recorder({ active = true, audio = false, spawn } = {}) {
-  const motion = [];
-  const spawned = [];
-  const r = new RingRecorder(quietLog(), (on) => motion.push(on), () => audio, (what, args) => {
+function recorder({ active = true, audio = false, spawn }: { active?: boolean; audio?: boolean; spawn?: (proc: FakeProcess) => void } = {}) {
+  const motion: boolean[] = [];
+  const spawned: Array<{ what: string; args: string[]; proc: FakeProcess }> = [];
+  const r = new RingRecorder(quietLog(), (on) => motion.push(on), () => audio, spawnWith((what, args) => {
     const proc = fakeProcess();
     proc.on('error', () => undefined); // as spawnFfmpeg does
     spawned.push({ what, args, proc });
     if (spawn) spawn(proc);
     return proc;
-  });
+  }));
   r.leftoverGapMs = 0; // the old-picture check has its own tests
   r.attached();
   if (active) {
@@ -93,7 +121,7 @@ const tick = () => new Promise((r) => setTimeout(r, 30)); // a feeder tick (20 m
 test('Mp4Splitter: the init is everything up to moov, each fragment ends with its mdat, in any chunk sizes', () => {
   const stream = Buffer.concat([box('ftyp', 24), box('moov', 40), box('moof', 20), box('mdat', 100), box('styp'), box('moof', 20), box('mdat', 50)]);
   const s = new Mp4Splitter();
-  const out = [];
+  const out: Array<{ type: string; data: Buffer }> = [];
   for (let i = 0; i < stream.length; i += 7) {
     out.push(...s.push(stream.subarray(i, i + 7)));
   }
@@ -114,12 +142,12 @@ test('Mp4Splitter: a box with a 64-bit size, and an invalid size is reported', (
 
 test('recordingArgs: follows HomeKit\'s configuration, with keyframes inside the fragment length', () => {
   const args = recordingArgs(configuration(), false);
-  const after = (flag) => args[args.indexOf(flag) + 1];
+  const after = (flag: string) => args[args.indexOf(flag) + 1];
   assert.strictEqual(after('-profile:v'), 'high');
   assert.strictEqual(after('-level:v'), '4.0');
   assert.strictEqual(after('-b:v'), '800k');
   assert.match(after('-vf'), /scale=1280:720:.*fps=15$/);
-  const every = Number(/n_forced\*([\d.]+)\)/.exec(after('-force_key_frames'))[1]);
+  const every = Number(/n_forced\*([\d.]+)\)/.exec(after('-force_key_frames') ?? '')?.[1]);
   assert.ok(every < 4 && every >= 3.5, `keyframe every ${every} s`);
   assert.ok(Number(after('-g')) >= every * 15, 'the GOP limit never adds a keyframe of its own');
   assert.ok(args.includes('-an'));
@@ -150,7 +178,7 @@ test('recorder: off in the Home app, a ring changes nothing', () => {
   assert.deepStrictEqual(motion, [false], 'only the reset when attached');
 });
 
-const ring = (r, call) => { for (const u of [sps, pps, idr(3000), p]) r.onCallVideo(call, u); };
+const ring = (r: RingRecorder, call: object) => { for (const u of [sps, pps, idr(3000), p]) r.onCallVideo(call, u); };
 
 test('recorder: motion off at startup, on at the first real picture (an empty black keyframe is skipped), off when the call ends', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
@@ -175,8 +203,8 @@ test('recorder: motion off at startup, on at the first real picture (an empty bl
 test('recorder: motion stays on at least 5 s for a short ring', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { r, motion } = recorder();
-  ring(r, 'call');
-  r.onCallEnded('call');
+  ring(r, asCall('call'));
+  r.onCallEnded(asCall('call'));
   assert.deepStrictEqual(motion, [false, true], 'still on right after');
   t.mock.timers.tick(5000);
   assert.deepStrictEqual(motion, [false, true, false]);
@@ -185,14 +213,14 @@ test('recorder: motion stays on at least 5 s for a short ring', (t) => {
 test('recorder: the recording ends when the intercom stops sending video, even with the call still on', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { r, motion } = recorder();
-  ring(r, 'call');
+  ring(r, asCall('call'));
   t.mock.timers.tick(4000);
-  r.onCallVideo('call', p);
+  r.onCallVideo(asCall('call'), p);
   t.mock.timers.tick(4000);
   assert.deepStrictEqual(motion, [false, true], 'video still coming');
   t.mock.timers.tick(1000);
   assert.deepStrictEqual(motion, [false, true, false], '5 s without video');
-  ring(r, 'call2');
+  ring(r, asCall('call2'));
   assert.deepStrictEqual(motion, [false, true, false, true], 'the next ring is recorded');
   r.shutdown();
 });
@@ -200,13 +228,13 @@ test('recorder: the recording ends when the intercom stops sending video, even w
 test('recorder: the 3-minute limit ends the recording and lets the next ring be recorded', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { r, motion } = recorder();
-  ring(r, 'call');
+  ring(r, asCall('call'));
   for (let i = 0; i < 180; i++) {
     t.mock.timers.tick(1000);
-    r.onCallVideo('call', p);
+    r.onCallVideo(asCall('call'), p);
   }
   assert.deepStrictEqual(motion, [false, true, false]);
-  ring(r, 'call2');
+  ring(r, asCall('call2'));
   assert.deepStrictEqual(motion, [false, true, false, true]);
   r.shutdown();
 });
@@ -214,26 +242,26 @@ test('recorder: the 3-minute limit ends the recording and lets the next ring be 
 test('recorder: turning recording off in the Home app, or losing the intercom, ends the recording', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { r, motion } = recorder();
-  ring(r, 'call');
+  ring(r, asCall('call'));
   t.mock.timers.tick(6000);
-  r.onCallVideo('call', p);
+  r.onCallVideo(asCall('call'), p);
   r.updateRecordingActive(false);
   assert.deepStrictEqual(motion, [false, true, false]);
   r.updateRecordingActive(true);
-  ring(r, 'call2');
+  ring(r, asCall('call2'));
   t.mock.timers.tick(6000);
-  r.onCallVideo('call2', p);
+  r.onCallVideo(asCall('call2'), p);
   r.reset();
   assert.deepStrictEqual(motion, [false, true, false, true, false]);
 });
 
-async function readAll(gen) {
-  const packets = [];
+async function readAll<T>(gen: AsyncIterable<T>): Promise<T[]> {
+  const packets: T[] = [];
   for await (const packet of gen) packets.push(packet);
   return packets;
 }
 
-const fmp4 = (proc) => {
+const fmp4 = (proc: FakeProcess) => {
   proc.stdout.emit('data', Buffer.concat([box('ftyp'), box('moov'), box('moof'), box('mdat')]));
   proc.stdout.emit('data', Buffer.concat([box('moof'), box('mdat', 32)]));
 };
@@ -269,8 +297,8 @@ test('recorder: the hub\'s request gets the ring from its first picture, then fr
 
 test('recorder: a request that comes just after a short ring still gets it, once', async () => {
   const { r, spawned } = recorder();
-  ring(r, 'call');
-  r.onCallEnded('call');
+  ring(r, asCall('call'));
+  r.onCallEnded(asCall('call'));
   const reading = readAll(r.handleRecordingStreamRequest(1));
   await tick();
   const { proc } = spawned[0];
@@ -278,7 +306,7 @@ test('recorder: a request that comes just after a short ring still gets it, once
   assert.strictEqual(proc.stdin.ended, true);
   fmp4(proc);
   proc.emit('close', 0);
-  assert.strictEqual((await reading).at(-1).isLast, true);
+  assert.strictEqual((await reading).at(-1)?.isLast, true);
   const abort = new AbortController();
   const again = r.handleRecordingStreamRequest(2, abort.signal).next();
   abort.abort();
@@ -288,10 +316,10 @@ test('recorder: a request that comes just after a short ring still gets it, once
 
 test('recorder: a second request during the same ring starts from the latest keyframe, not the start', async () => {
   const { r, spawned } = recorder();
-  ring(r, 'call');
+  ring(r, asCall('call'));
   const first = readAll(r.handleRecordingStreamRequest(1));
   await tick();
-  for (const u of [sps, pps, idr(2500), p]) r.onCallVideo('call', u);
+  for (const u of [sps, pps, idr(2500), p]) r.onCallVideo(asCall('call'), u);
   const second = readAll(r.handleRecordingStreamRequest(2));
   await tick();
   const v2 = videoTags(spawned[1].proc.stdin.written);
@@ -314,7 +342,7 @@ test('recorder: a request with no ring within the wait, or aborted, fails withou
 
 test('recorder: HomeKit closing the stream stops ffmpeg and ends the request', async () => {
   const { r, spawned } = recorder();
-  ring(r, 'call');
+  ring(r, asCall('call'));
   const reading = readAll(r.handleRecordingStreamRequest(3));
   await tick();
   r.closeRecordingStream(3, 5);
@@ -325,14 +353,14 @@ test('recorder: HomeKit closing the stream stops ffmpeg and ends the request', a
 
 test('recorder: ffmpeg that fails to start (no exit event, only error and close) ends the request', async () => {
   const { r } = recorder({ spawn: (proc) => setImmediate(() => { proc.exitCode = -2; proc.emit('error', new Error('spawn ENOENT')); proc.emit('close', -2); }) });
-  ring(r, 'call');
+  ring(r, asCall('call'));
   await assert.rejects(readAll(r.handleRecordingStreamRequest(4)), /no ring to record/);
   r.shutdown();
 });
 
 test('recorder: aborted by hap while waiting for ffmpeg\'s output, the request ends', async () => {
   const { r } = recorder();
-  ring(r, 'call');
+  ring(r, asCall('call'));
   const abort = new AbortController();
   const reading = readAll(r.handleRecordingStreamRequest(5, abort.signal));
   await tick();
@@ -343,13 +371,13 @@ test('recorder: aborted by hap while waiting for ffmpeg\'s output, the request e
 
 test('RingFeeder: frames are stamped with when they arrived, also when the request comes late; a split keyframe is one frame', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
-  const s = new RingSource('call', [sps, pps, nal(0x65, 0x80, 1), nal(0x65, 0x00, 2)]); // a keyframe in two slices
+  const s = new RingSource(asCall('call'), [sps, pps, nal(0x65, 0x80, 1), nal(0x65, 0x00, 2)]); // a keyframe in two slices
   t.mock.timers.tick(125);
   s.push(nal(0x41, 0x80));
   t.mock.timers.tick(125);
   s.push(nal(0x41, 0x80));
   t.mock.timers.tick(2000); // the request comes 2 s later
-  const out = [];
+  const out: Buffer[] = [];
   let ended = false;
   new RingFeeder(s, 0, (b) => out.push(b), false, () => (ended = true));
   t.mock.timers.tick(100);
@@ -365,16 +393,17 @@ test('RingFeeder: frames are stamped with when they arrived, also when the reque
 
 test('RingFeeder: the sound keeps time with the picture: silence until the call\'s sound starts, and in its gaps', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 2_000_000 });
-  const s = new RingSource('call', [sps, pps, idr(3000)]);
-  const out = [];
+  const s = new RingSource(asCall('call'), [sps, pps, idr(3000)]);
+  const out: Buffer[] = [];
   const f = new RingFeeder(s, 0, (b) => out.push(b), true, () => undefined);
-  const step = (sound) => { s.push(p); if (sound) s.pushAudio(sound); t.mock.timers.tick(20); }; // the picture keeps coming
+  const step = (sound?: Buffer) => { s.push(p); if (sound) s.pushAudio(sound); t.mock.timers.tick(20); }; // the picture keeps coming
   for (let i = 0; i < 100; i++) step(); // 2 s of ringing without sound
   assert.ok(Math.abs(soundBytes(out) - (P + 2000 - 200) * 8) <= 160, `silence up to 200 ms behind: ${soundBytes(out)}`);
   assert.ok(flvTags(out).filter((x) => x.type === 8).every((x) => x.data[0] === 0x70 && x.data.subarray(1).every((b) => b === 0xd5)), 'A-law silence');
   for (let i = 0; i < 50; i++) step(Buffer.alloc(160, 1)); // 1 s of the call's sound
   assert.ok(Math.abs(soundBytes(out) - (P + 3000) * 8) <= 2 * 160, `the sound starts where it belongs in time: ${soundBytes(out)}`);
   const first = flvTags(out).find((x) => x.type === 8 && x.data[1] === 1);
+  assert.ok(first, 'the call\'s sound is there');
   assert.ok(Math.abs(first.ms - (P + 2000)) <= 20, `stamped at 2 s after the prebuffer: ${first.ms}`);
   for (let i = 0; i < 50; i++) step(); // 1 s gap
   step(Buffer.alloc(160, 2));
@@ -384,8 +413,8 @@ test('RingFeeder: the sound keeps time with the picture: silence until the call\
 });
 
 test('RingFeeder: ffmpeg finds the sound at once, even after a large buffered keyframe', () => {
-  const s = new RingSource('call', [sps, pps, idr(34_000)]);
-  const out = [];
+  const s = new RingSource(asCall('call'), [sps, pps, idr(34_000)]);
+  const out: Buffer[] = [];
   const f = new RingFeeder(s, 0, (b) => out.push(b), true, () => undefined);
   const tags = flvTags(out);
   assert.strictEqual(tags[0].type, 8, 'a piece of silence before any video');
@@ -395,10 +424,10 @@ test('RingFeeder: ffmpeg finds the sound at once, even after a large buffered ke
 
 test('RingFeeder: sound delayed by a Wi-Fi stall is dropped, not appended late (picture and sound stay together)', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 3_000_000 });
-  const s = new RingSource('call', [sps, pps, idr(3000)]);
-  const out = [];
+  const s = new RingSource(asCall('call'), [sps, pps, idr(3000)]);
+  const out: Buffer[] = [];
   const f = new RingFeeder(s, 0, (b) => out.push(b), true, () => undefined);
-  const step = (sound) => { s.push(p); if (sound) s.pushAudio(sound); t.mock.timers.tick(20); };
+  const step = (sound?: Buffer) => { s.push(p); if (sound) s.pushAudio(sound); t.mock.timers.tick(20); };
   for (let i = 0; i < 50; i++) step(Buffer.alloc(160, 1)); // 1 s of sound
   for (let i = 0; i < 50; i++) step(); // a 1 s stall
   for (let i = 0; i < 50; i++) s.pushAudio(Buffer.alloc(160, 3)); // the stalled second arrives at once
@@ -411,8 +440,8 @@ test('RingFeeder: sound delayed by a Wi-Fi stall is dropped, not appended late (
 
 test('RingFeeder: when the picture stops before the ring ends, the sound stops with it (the last fragment stays short)', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 4_000_000 });
-  const s = new RingSource('call', [sps, pps, idr(3000)]);
-  const out = [];
+  const s = new RingSource(asCall('call'), [sps, pps, idr(3000)]);
+  const out: Buffer[] = [];
   let ended = false;
   new RingFeeder(s, 0, (b) => out.push(b), true, () => (ended = true));
   for (let i = 0; i < 50; i++) { s.push(p); s.pushAudio(Buffer.alloc(160, 1)); t.mock.timers.tick(20); }
@@ -425,14 +454,14 @@ test('RingFeeder: when the picture stops before the ring ends, the sound stops w
 });
 
 test('FlvWriter: an FLV header for video (and sound), and tags with 32-bit times', () => {
-  const out = [];
+  const out: Buffer[] = [];
   const w = new FlvWriter((b) => out.push(b), true);
   assert.deepStrictEqual([...out[0].subarray(0, 5)], [0x46, 0x4c, 0x56, 1, 5]);
   w.audio(Buffer.alloc(8, 0xd5), 0x1234567);
   const [tag] = flvTags(out);
   assert.strictEqual(tag.ms, 0x1234567);
   new FlvWriter((b) => out.push(b), false);
-  assert.strictEqual(out.at(-1)[4], 1);
+  assert.strictEqual(out.at(-1)?.[4], 1);
 });
 
 test('settings: recording follows calls even with answering off, and warns without the camera or rings', () => {
@@ -445,8 +474,8 @@ test('settings: recording follows calls even with answering off, and warns witho
 
 test('camera: with recording, HomeKit gets a motion sensor and recording management; without, neither', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  const make = (recording) => {
-    const cam = new DoorbellCamera({ hap }, quietLog(), resolveSettings({ camera: true, recording, host: 'h', token: 't' }), () => undefined);
+  const make = (recording: boolean) => {
+    const cam = newCamera(recording);
     new hap.Accessory('Door', hap.uuid.generate(`door-${recording}`)).configureController(cam.controller);
     return cam;
   };
@@ -456,17 +485,17 @@ test('camera: with recording, HomeKit gets a motion sensor and recording managem
   assert.ok(on.controller.recordingManagement);
   on.recorder.updateRecordingActive(true);
   on.recorder.updateRecordingConfiguration(configuration());
-  for (const u of [sps, pps, idr(3000), p]) on.recorder.onCallVideo('call', u);
+  for (const u of [sps, pps, idr(3000), p]) on.recorder.onCallVideo(asCall('call'), u);
   assert.strictEqual(on.controller.motionService.getCharacteristic(hap.Characteristic.MotionDetected).value, true, 'the ring turns the camera\'s motion sensor on');
-  on.recorder.onCallEnded('call');
+  on.recorder.onCallEnded(asCall('call'));
   t.mock.timers.tick(5000);
   assert.strictEqual(on.controller.motionService.getCharacteristic(hap.Characteristic.MotionDetected).value, false);
-  on.shutdown();
+  void on.shutdown();
   const off = make(false);
   assert.strictEqual(off.recorder, undefined);
   assert.strictEqual(off.controller.motionService, undefined);
   assert.strictEqual(off.controller.recordingManagement, undefined);
-  off.shutdown();
+  void off.shutdown();
 });
 
 // The real thing: the recorder and ffmpeg turn intercom-like video (640x240, 16 fps, a keyframe
@@ -483,14 +512,15 @@ test('recording with ffmpeg: fragments start with a keyframe and are no longer t
   const h264 = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc=size=640x240:rate=16:duration=${seconds}`,
     '-c:v', 'libx264', '-g', '48', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', 'pipe:1'], { maxBuffer: 64 << 20 }).stdout;
   // Split into NAL units with 4-byte start codes, as the depacketizer gives them.
-  const starts = [];
+  const starts: number[] = [];
   for (let i = 0; i + 3 <= h264.length; i++) if (h264[i] === 0 && h264[i + 1] === 0 && h264[i + 2] === 1) { starts.push(i); i += 2; }
   const units = starts.map((st, k) => {
-    const end = k + 1 < starts.length ? (h264[starts[k + 1] - 1] === 0 ? starts[k + 1] - 1 : starts[k + 1]) : h264.length;
+    const next = starts[k + 1];
+    const end = next !== undefined ? (h264[next - 1] === 0 ? next - 1 : next) : h264.length;
     return Buffer.concat([Buffer.from([0, 0, 0, 1]), h264.subarray(st + 3, end)]);
   });
   // The local ffmpeg may lack libfdk_aac: use its own AAC encoder for the test.
-  const spawnTest = (what, args) => {
+  const spawnTest = (what: string, args: string[]) => {
     const fixed = encoders.includes('libfdk_aac') ? args : args.map((a) => (a === 'libfdk_aac' ? 'aac' : a)).filter((a, i, arr) => a !== '-profile:a' && arr[i - 1] !== '-profile:a');
     return spawnFfmpeg('ffmpeg', quietLog())(what, fixed);
   };
@@ -505,14 +535,14 @@ test('recording with ffmpeg: fragments start with a keyframe and are no longer t
   const timer = setInterval(() => {
     const due = Math.floor(((Date.now() - started) / 1000) * 16);
     while (n < units.length && units.slice(0, n).filter((u) => [1, 5].includes(u[4] & 0x1f)).length < due) r.onCallVideo(call, units[n++]);
-    if (Date.now() - started > 3000) r.onCallAudio(call, Buffer.from({ length: 160 }, (_, k) => (k % 2 ? 0x2a : 0xaa))); // a loud tone
+    if (Date.now() - started > 3000) r.onCallAudio(call, Buffer.alloc(160)); // loud: A-law 0x00 is a full-scale level (the same bytes the JavaScript version sent)
     if (n >= units.length) { clearInterval(timer); r.onCallEnded(call); }
   }, 20);
-  const packets = [];
+  const packets: Array<{ data: Buffer; isLast: boolean }> = [];
   for await (const packet of r.handleRecordingStreamRequest(1)) packets.push(packet);
   r.shutdown();
-  assert.ok(packets.at(-1).isLast);
-  const init = packets[0].data;
+  assert.ok(packets.at(-1)?.isLast);
+  const init = packets[0]?.data ?? Buffer.alloc(0);
   const fragments = packets.slice(1);
   assert.ok(fragments.length >= 2, `${fragments.length} fragments`);
   for (const f of fragments) {
@@ -525,7 +555,7 @@ test('recording with ffmpeg: fragments start with a keyframe and are no longer t
     assert.ok(s <= 4.0, `${s.toFixed(3)} s`);
   }
   // How long each track is: the end of its last packet.
-  const end = (stream) => {
+  const end = (stream: string) => {
     const rows = spawnSync('ffprobe', ['-v', 'error', '-select_streams', stream, '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', '-i', 'pipe:0'],
       { input: Buffer.concat(packets.map((x) => x.data)), encoding: 'utf8', maxBuffer: 16 << 20 }).stdout.trim().split('\n').map((l) => l.split(',').map(Number));
     return Math.max(...rows.map(([pts, d]) => pts + (d || 0)));
@@ -537,7 +567,7 @@ test('recording with ffmpeg: fragments start with a keyframe and are no longer t
   // Silent until the call's sound starts at 3 s, loud after.
   // -ss after -i: ffmpeg decodes from the start and drops what's before `at`. (Before -i it
   // seeks, which on a pipe sometimes measured nothing: 2 failures in 10 runs.)
-  const loudness = (at) => {
+  const loudness = (at: number) => {
     const out = spawnSync('ffmpeg', ['-hide_banner', '-i', 'pipe:0', '-ss', String(at), '-t', '0.5', '-map', '0:a', '-af', 'volumedetect', '-f', 'null', '-'],
       { input: Buffer.concat(packets.map((x) => x.data)), encoding: 'utf8', maxBuffer: 16 << 20 }).stderr;
     const m = /mean_volume: (-?[\d.]+) dB/.exec(out);
@@ -549,11 +579,11 @@ test('recording with ffmpeg: fragments start with a keyframe and are no longer t
 });
 
 test('camera: a camera Homebridge already had gets the recording services and motion sensor, and loses them when recording is turned off', () => {
-  const { PlatformAccessory } = require(mod_path.join(import.meta.dirname, '../node_modules/homebridge/dist/platformAccessory.js'));
-  const make = (recording) => new DoorbellCamera({ hap }, quietLog(), resolveSettings({ camera: true, recording, host: 'h', token: 't' }), () => undefined);
-  const restart = (a) => PlatformAccessory.deserialize(JSON.parse(JSON.stringify(PlatformAccessory.serialize(a))));
-  const has = (a, s, subtype) => a.services.some((x) => x.UUID === s.UUID && (subtype === undefined || x.subtype === subtype));
-  let a = Object.assign(new PlatformAccessory('Door Camera', hap.uuid.generate('door-camera-cached')), { _associatedPlugin: 'p', _associatedPlatform: 'P' });
+  const { PlatformAccessory } = require(mod_path.join(import.meta.dirname, '../node_modules/homebridge/dist/platformAccessory.js')) as { PlatformAccessory: typeof PlatformAccessoryClass };
+  const make = (recording: boolean) => newCamera(recording);
+  const restart = (a: PlatformAccessoryClass) => PlatformAccessory.deserialize(JSON.parse(JSON.stringify(PlatformAccessory.serialize(a))) as ReturnType<typeof PlatformAccessory.serialize>);
+  const has = (a: PlatformAccessoryClass, s: { UUID: string }, subtype?: string) => a.services.some((x) => x.UUID === s.UUID && (subtype === undefined || x.subtype === subtype));
+  let a: PlatformAccessoryClass = Object.assign(new PlatformAccessory('Door Camera', hap.uuid.generate('door-camera-cached')), { _associatedPlugin: 'p', _associatedPlatform: 'P' });
   make(false).attach(a);
   assert.ok(!has(a, hap.Service.MotionSensor));
   a = restart(a);
@@ -561,33 +591,35 @@ test('camera: a camera Homebridge already had gets the recording services and mo
   cam.attach(a);
   assert.ok(has(a, hap.Service.MotionSensor, 'recording'), 'the motion sensor is on the accessory (hap-nodejs\'s own would not be)');
   assert.ok(has(a, hap.Service.CameraRecordingManagement) && has(a, hap.Service.CameraOperatingMode) && has(a, hap.Service.DataStreamTransportManagement));
-  assert.ok(a.getService(hap.Service.CameraRecordingManagement).linkedServices.includes(cam.motionService));
+  assert.ok(a.getService(hap.Service.CameraRecordingManagement)?.linkedServices.includes(internals<{ motionService: never }>(cam).motionService));
   a = restart(a);
   make(true).attach(a);
   assert.strictEqual(a.services.filter((x) => x.UUID === hap.Service.MotionSensor.UUID).length, 1, 'one motion sensor after another restart');
   a = restart(a);
   make(false).attach(a);
   assert.ok(!has(a, hap.Service.MotionSensor) && !has(a, hap.Service.CameraRecordingManagement), 'all gone with recording off');
-  cam.shutdown();
+  void cam.shutdown();
 });
 
 test('camera: Record audio in the Home app reaches the recorder (beta.1-3 read it from the wrong service)', () => {
-  const cam = new DoorbellCamera({ hap }, quietLog(), resolveSettings({ camera: true, recording: true, host: 'h', token: 't' }), () => undefined);
+  const cam = newCamera(true);
   new hap.Accessory('Door', hap.uuid.generate('door-audio')).configureController(cam.controller);
+  const recorder = internals<{ audioActive(): boolean } | undefined>(cam.recorder);
+  assert.ok(cam.controller.recordingManagement && recorder);
   const audio = cam.controller.recordingManagement.recordingManagementService.getCharacteristic(hap.Characteristic.RecordingAudioActive);
-  assert.strictEqual(cam.recorder.audioActive(), false);
+  assert.strictEqual(recorder.audioActive(), false);
   audio.setValue(1);
-  assert.strictEqual(cam.recorder.audioActive(), true, 'on in the Home app: the recording has sound');
+  assert.strictEqual(recorder.audioActive(), true, 'on in the Home app: the recording has sound');
   audio.setValue(0);
-  assert.strictEqual(cam.recorder.audioActive(), false);
-  cam.shutdown();
+  assert.strictEqual(recorder.audioActive(), false);
+  void cam.shutdown();
 });
 
 test('recorder log (debug): when HomeKit asked, when the first piece went, and the sound kept, gap-filled and dropped (2.3.0-beta.5)', async () => {
-  const lines = [];
-  const log = { ...quietLog(), debug: (m) => lines.push(m) };
-  const procs = [];
-  const r = new RingRecorder(log, () => undefined, () => true, () => { const p = fakeProcess(); p.on('error', () => undefined); procs.push(p); return p; });
+  const lines: string[] = [];
+  const log = fake<Logging>({ ...quietLog(), debug: (m: string) => lines.push(m) });
+  const procs: FakeProcess[] = [];
+  const r = new RingRecorder(log, () => undefined, () => true, spawnWith(() => { const p = fakeProcess(); p.on('error', () => undefined); procs.push(p); return p; }));
   r.leftoverGapMs = 0;
   r.updateRecordingActive(true);
   r.updateRecordingConfiguration(configuration());
@@ -613,8 +645,8 @@ test('recorder log (debug): when HomeKit asked, when the first piece went, and t
 
 test("recording: the intercom's old picture (a keyframe with another 1 s after it) is skipped; the clip starts at the fresh one (2.3.3)", async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 3_000_000 });
-  const firstFrame = (s) => {
-    const out = [];
+  const firstFrame = (s: RingSource) => {
+    const out: Buffer[] = [];
     const f = new RingFeeder(s, s.start, (b) => out.push(b), false, () => undefined);
     t.mock.timers.tick(40);
     f.stop();
@@ -623,7 +655,7 @@ test("recording: the intercom's old picture (a keyframe with another 1 s after i
     return v[1].data.length; // 5 + 4 + the keyframe's bytes
   };
   // The fresh keyframe with its own SPS/PPS, 1 s after the old one.
-  let s = new RingSource('call', [sps, pps, idr(3000)]);
+  let s = new RingSource(asCall('call'), [sps, pps, idr(3000)]);
   s.push(p);
   t.mock.timers.tick(1000);
   for (const u of [sps, pps, idr(2500), p]) s.push(u);
@@ -633,7 +665,7 @@ test("recording: the intercom's old picture (a keyframe with another 1 s after i
   assert.strictEqual(firstFrame(s), 5 + 4 + 2496, 'the clip starts with the fresh picture');
   s.end();
   // Without its own SPS/PPS: the ones before it are used.
-  s = new RingSource('call', [sps, pps, idr(3000)]);
+  s = new RingSource(asCall('call'), [sps, pps, idr(3000)]);
   s.push(p);
   t.mock.timers.tick(800);
   for (const u of [idr(2500), p]) s.push(u);
@@ -642,7 +674,7 @@ test("recording: the intercom's old picture (a keyframe with another 1 s after i
   assert.strictEqual(firstFrame(s), 5 + 4 + 2496);
   s.end();
   // The next keyframe only 3 s later: an ordinary start, the first keyframe is kept.
-  s = new RingSource('call', [sps, pps, idr(3000)]);
+  s = new RingSource(asCall('call'), [sps, pps, idr(3000)]);
   s.push(p);
   let settled = false;
   void s.ready.then(() => (settled = true));
@@ -656,12 +688,12 @@ test("recording: the intercom's old picture (a keyframe with another 1 s after i
   assert.strictEqual(firstFrame(s), 5 + 4 + 2996);
   s.end();
   // The ring ending decides at once.
-  s = new RingSource('call', [sps, pps, idr(3000)]);
+  s = new RingSource(asCall('call'), [sps, pps, idr(3000)]);
   s.end();
   await s.ready;
   assert.strictEqual(s.start, 0);
   // A keyframe followed straight by SPS/PPS still counts as complete (review).
-  s = new RingSource('call', [sps, pps, idr(3000)]);
+  s = new RingSource(asCall('call'), [sps, pps, idr(3000)]);
   s.push(sps);
   t.mock.timers.tick(900);
   for (const u of [pps, idr(2500), sps]) s.push(u);
@@ -671,8 +703,8 @@ test("recording: the intercom's old picture (a keyframe with another 1 s after i
 });
 
 test('recorder: after an empty (black) keyframe the recording starts at the first real one at once (2.3.3 review)', async () => {
-  const procs = [];
-  const r = new RingRecorder(quietLog(), () => undefined, () => false, () => { const pr = fakeProcess(); pr.on('error', () => undefined); procs.push(pr); return pr; });
+  const procs: FakeProcess[] = [];
+  const r = new RingRecorder(quietLog(), () => undefined, () => false, spawnWith(() => { const pr = fakeProcess(); pr.on('error', () => undefined); procs.push(pr); return pr; }));
   r.attached();
   r.updateRecordingActive(true);
   r.updateRecordingConfiguration(configuration());
@@ -687,10 +719,10 @@ test('recorder: after an empty (black) keyframe the recording starts at the firs
 });
 
 test('recorder: the request waits for the fresh keyframe and logs that the first was the old picture (2.3.3)', async () => {
-  const lines = [];
-  const log = { ...quietLog(), debug: (m) => lines.push(m) };
-  const procs = [];
-  const r = new RingRecorder(log, () => undefined, () => false, () => { const pr = fakeProcess(); pr.on('error', () => undefined); procs.push(pr); return pr; });
+  const lines: string[] = [];
+  const log = fake<Logging>({ ...quietLog(), debug: (m: string) => lines.push(m) });
+  const procs: FakeProcess[] = [];
+  const r = new RingRecorder(log, () => undefined, () => false, spawnWith(() => { const pr = fakeProcess(); pr.on('error', () => undefined); procs.push(pr); return pr; }));
   r.attached();
   r.updateRecordingActive(true);
   r.updateRecordingConfiguration(configuration());

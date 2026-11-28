@@ -1,30 +1,84 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { EventEmitter } from 'events';
-import { DoorbellCamera } from '../dist/camera.js';
-import { resolveSettings } from '../dist/config.js';
-import { quietLog } from './helpers.js';
+import { DoorbellCamera } from '../src/camera.js';
+import { fake, internals, quietLog, settingsFrom as resolveSettings } from './helpers.js';
+import type { API, Logging } from 'homebridge';
+import type { CallHandler } from '../src/call.js';
+import type { Settings } from '../src/config.js';
 import mod_fs from 'fs';
 import mod_os from 'os';
 import mod_path from 'path';
-import * as mod_camera from '../dist/camera.js';
+import * as mod_camera from '../src/camera.js';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 
-const hap = require('@homebridge/hap-nodejs');
+const hap = require('@homebridge/hap-nodejs') as API['hap'];
 
-function fakeProcess() {
-  const p = new EventEmitter();
+/** An ffmpeg process, faked: what was written to it, and whether it was killed. */
+type FakeProcess = EventEmitter & {
+  exitCode: number | null;
+  stdin: EventEmitter & { written: Buffer[]; write(b: Buffer): boolean; end(): void; destroy(): void };
+  stdout: EventEmitter;
+  kill(signal?: string): void;
+};
+
+/** The intercom's media for a call, faked. */
+type FakeMedia = EventEmitter & {
+  ended: number;
+  end(): Promise<void>;
+  describe(): string;
+  sendAudio(): Promise<undefined>;
+  openSound?: () => Promise<void>;
+};
+
+/** A camera's private parts, as the tests set them up, replace or read them. */
+interface CameraInternals {
+  spawned: Array<[string, FakeProcess]>;
+  spawnProcess: (what: string, args?: string[], isExpected?: (text: string) => boolean) => FakeProcess;
+  keyframes: { leftoverGapMs: number; push(unit: Buffer): void; visitor(maxAgeMs?: number): Buffer | undefined };
+  pending: Map<string, object>;
+  active: Map<string, object>;
+  lastVisitor: () => Promise<Buffer | undefined>;
+  placeholderPath: () => Promise<string>;
+  placeholderImage: () => Promise<Buffer>;
+  startCapture: () => Promise<unknown>;
+  saveRingPicture: () => Promise<void>;
+  getCall: () => unknown;
+  log: Logging & { lines: string[] };
+  pictureWait?: { resolve(): void };
+  startStream(id: string, request: object): Promise<void>;
+  stopStream(id: string, reason: string): Promise<void>;
+  startTalkBack(active: object, prepared: object, media: FakeMedia): void;
+  handleStreamRequest(request: object, callback: (error?: Error) => void): void;
+  previewVideo(call: object, unit: Buffer): void;
+  previewDone(): void;
+  ring(): void;
+  snapshot(request: { width: number; height: number }): Promise<Buffer>;
+  previewStarted(): void;
+  previewEmptyKeyframe(): void;
+  workFile(name: string): Promise<string>;
+}
+
+type TestCamera = Omit<DoorbellCamera, keyof CameraInternals> & CameraInternals;
+
+/** A camera on a fake API, with its private parts reachable. */
+function newCamera(api: object, log: Logging, settings: Settings, getCall: () => unknown, onEvent?: (kind: 'view', text: string, t: number) => void): TestCamera {
+  return internals<TestCamera>(new DoorbellCamera(fake<API>(api), log, settings, getCall as () => CallHandler | undefined, onEvent));
+}
+
+function fakeProcess(): FakeProcess {
+  const p = new EventEmitter() as FakeProcess;
   p.exitCode = null;
-  p.stdin = Object.assign(new EventEmitter(), { written: [], write(b) { p.stdin.written.push(b); return true; }, end() {}, destroy() {} });
+  p.stdin = Object.assign(new EventEmitter(), { written: [] as Buffer[], write(b: Buffer) { p.stdin.written.push(b); return true; }, end() {}, destroy() {} });
   p.stdout = new EventEmitter();
   p.kill = () => { p.exitCode = 0; };
   return p;
 }
 
-function fakeMedia() {
-  const m = new EventEmitter();
+function fakeMedia(): FakeMedia {
+  const m = new EventEmitter() as FakeMedia;
   m.ended = 0;
   m.end = async () => { m.ended++; };
   m.describe = () => 'fake';
@@ -32,24 +86,24 @@ function fakeMedia() {
   return m;
 }
 
-function camera(config = {}, media) {
+function camera(config: Record<string, unknown> = {}, media?: FakeMedia) {
   const settings = resolveSettings({ camera: true, answerMode: 'answer-on-view', host: 'h', token: 't', ...config });
   const call = media ? { startMedia: async () => media } : undefined;
-  const cam = new DoorbellCamera({ hap }, quietLog(), settings, () => call);
+  const cam = newCamera({ hap }, quietLog(), settings, () => call);
   cam.keyframes.leftoverGapMs = 0; // the old-picture check has its own tests
   cam.spawned = [];
   cam.spawnProcess = (what) => { const p = fakeProcess(); cam.spawned.push([what, p]); return p; };
   return cam;
 }
 
-function pending(cam, id) {
+function pending(cam: TestCamera, id: string) {
   cam.pending.set(id, {
     address: '127.0.0.1', ipv6: false, videoPort: 9, videoReturnPort: 0, videoSrtp: Buffer.alloc(30), videoSsrc: 1,
     audioPort: 9, audioReturnPort: 0, audioSrtp: Buffer.alloc(30), audioSsrc: 2,
   });
 }
 
-const request = (id) => ({
+const request = (id: string) => ({
   type: 'start', sessionID: id,
   video: { width: 640, height: 480, fps: 15, max_bit_rate: 300, pt: 99, mtu: 1378, rtcp_interval: 0.5 },
   audio: { sample_rate: 16, max_bit_rate: 24, pt: 110 },
@@ -57,14 +111,15 @@ const request = (id) => ({
 
 test('a viewer that leaves while the still picture is prepared starts no ffmpeg (beta.26)', async () => {
   const cam = camera();
-  let release;
-  cam.lastVisitor = () => new Promise((r) => (release = r));
+  const gate: { release?: (value: unknown) => void } = {};
+  cam.lastVisitor = () => new Promise((r) => (gate.release = (picture) => r(picture as Buffer)));
   cam.placeholderPath = async () => '/nonexistent.jpg';
   pending(cam, 'aaaaaaaa-1');
   const starting = cam.startStream('aaaaaaaa-1', request('aaaaaaaa-1'));
   await new Promise((r) => setImmediate(r));
   await cam.stopStream('aaaaaaaa-1', 'viewer closed');
-  release(Buffer.from('jpeg'));
+  assert.ok(gate.release);
+  gate.release(Buffer.from('jpeg'));
   await starting;
   assert.deepStrictEqual(cam.spawned, []);
   assert.strictEqual(cam.active.size, 0);
@@ -73,14 +128,15 @@ test('a viewer that leaves while the still picture is prepared starts no ffmpeg 
 test('a viewer that leaves while the recording starts starts no ffmpeg and closes the recording (beta.26)', async () => {
   const media = fakeMedia();
   const cam = camera({ mediaCaptureDir: '/tmp/x', talkBack: false }, media);
-  let release;
+  const gate: { release?: (value: unknown) => void } = {};
   let closed = 0;
-  cam.startCapture = () => new Promise((r) => (release = r));
+  cam.startCapture = () => new Promise((r) => (gate.release = r));
   pending(cam, 'bbbbbbbb-1');
   const starting = cam.startStream('bbbbbbbb-1', request('bbbbbbbb-1'));
-  while (!release) await new Promise((r) => setImmediate(r));
+  while (!gate.release) await new Promise((r) => setImmediate(r));
   await cam.stopStream('bbbbbbbb-1', 'viewer closed');
-  release({ close: () => closed++, video: { write() {} }, audio: { write() {} }, talk: { write() {} } });
+  assert.ok(gate.release);
+  gate.release({ close: () => closed++, video: { write() {} }, audio: { write() {} }, talk: { write() {} } });
   await starting;
   assert.deepStrictEqual(cam.spawned, []);
   assert.strictEqual(closed, 1);
@@ -111,17 +167,18 @@ test('two viewers of one call feed the keyframe cache once (beta.26)', async () 
 test('a call that ends while the recording starts ends the view instead of starting ffmpeg (beta.26)', async () => {
   const media = fakeMedia();
   const cam = camera({ mediaCaptureDir: '/tmp/x', talkBack: false }, media);
-  let release;
+  const gate: { release?: (value: unknown) => void } = {};
   let closed = 0;
   let forced = 0;
   cam.controller.forceStopStreamingSession = () => forced++;
-  cam.startCapture = () => new Promise((r) => (release = r));
+  cam.startCapture = () => new Promise((r) => (gate.release = r));
   pending(cam, 'dddddddd-1');
   const starting = cam.startStream('dddddddd-1', request('dddddddd-1'));
-  while (!release) await new Promise((r) => setImmediate(r));
+  while (!gate.release) await new Promise((r) => setImmediate(r));
   Object.defineProperty(media, 'isEnded', { value: true });
   media.emit('end', 'the intercom ended the call');
-  release({ close: () => closed++, video: { write() {} }, audio: { write() {} }, talk: { write() {} } });
+  assert.ok(gate.release);
+  gate.release({ close: () => closed++, video: { write() {} }, audio: { write() {} }, talk: { write() {} } });
   await starting;
   assert.deepStrictEqual(cam.spawned, []);
   assert.strictEqual(closed, 1);
@@ -145,7 +202,7 @@ test('media that already ended when the view starts gives the still picture (bet
 test("ring preview video becomes the visitor's picture (test build)", () => {
   const cam = camera({ ringPreview: true });
   const callObj = {};
-  for (const u of [[0x67, 1], [0x68, 2], [0x65, ...Array(2100).fill(3)], [0x41, 4]]) cam.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u]));
+  for (const u of [[0x67, 1], [0x68, 2], [0x65, ...Array<number>(2100).fill(3)], [0x41, 4]]) cam.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u]));
   const v = cam.keyframes.visitor(60_000);
   assert.ok(v && v.includes(0x65));
 });
@@ -155,16 +212,16 @@ test("the last visitor's picture survives a restart, and expires with lastVisito
   const os = mod_os;
   const path = mod_path;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'comelit-visitor-'));
-  const make = (config = {}) => {
+  const make = (config: Record<string, unknown> = {}) => {
     const settings = resolveSettings({ camera: true, answerMode: 'answer-on-view', host: 'h', token: 't', ...config });
-    const c = new DoorbellCamera({ hap, user: { storagePath: () => dir } }, quietLog(), settings, () => undefined);
+    const c = newCamera({ hap, user: { storagePath: () => dir } }, quietLog(), settings, () => undefined);
     c.keyframes.leftoverGapMs = 0;
     return c;
   };
   const file = path.join(dir, 'comelit-last-visitor.h264');
   const first = make();
   const callObj = {};
-  for (const u of [[0x67, 1], [0x68, 2], [0x65, ...Array(2100).fill(3)], [0x41, 4]]) first.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u]));
+  for (const u of [[0x67, 1], [0x68, 2], [0x65, ...Array<number>(2100).fill(3)], [0x41, 4]]) first.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u]));
   for (let i = 0; i < 100 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 5));
   assert.ok(fs.existsSync(file), 'saved');
   const restarted = make();
@@ -179,7 +236,7 @@ test("the last visitor's picture survives a restart, and expires with lastVisito
   fs.rmSync(dir, { recursive: true });
 });
 
-function pictureCamera(config) {
+function pictureCamera(config?: Record<string, unknown>) {
   const cam = camera({ ringPreview: true, ...config });
   cam.lastVisitor = async () => (cam.keyframes.visitor() ? Buffer.from('visitor') : undefined);
   cam.placeholderImage = async () => Buffer.from('idle');
@@ -187,7 +244,7 @@ function pictureCamera(config) {
   cam.getCall = () => ({ previewOn: true });
   return cam;
 }
-const feed = (cam, callObj) => { for (const u of [[0x67, 1], [0x68, 2], [0x65, ...Array(2100).fill(3)], [0x41, 4]]) cam.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u])); };
+const feed = (cam: TestCamera, callObj: object) => { for (const u of [[0x67, 1], [0x68, 2], [0x65, ...Array<number>(2100).fill(3)], [0x41, 4]]) cam.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u])); };
 
 test("a picture asked for right after a ring waits for the ring preview's picture (beta.28)", async () => {
   const cam = pictureCamera();
@@ -218,7 +275,7 @@ test('without the ring preview, a picture is never held (beta.28)', async () => 
 });
 
 test('no wait when no ring preview can run (answering off, or no picture kept) (beta.29)', async () => {
-  for (const [config, call] of [[{}, { previewOn: false }], [{ lastVisitorMinutes: 0 }, { previewOn: true }]]) {
+  for (const [config, call] of [[{}, { previewOn: false }], [{ lastVisitorMinutes: 0 }, { previewOn: true }]] as const) {
     const cam = pictureCamera(config);
     cam.getCall = () => call;
     cam.ring();
@@ -264,7 +321,7 @@ test("with mediaCaptureDir, each ring's notification picture is saved once, last
   cam.ring();
   const first = await cam.snapshot({ width: 640, height: 480 });
   await cam.snapshot({ width: 640, height: 480 });
-  let files;
+  let files: string[] = [];
   for (let i = 0; i < 100; i++) {
     files = fs.readdirSync(dir).filter((f) => f.startsWith('ring-')).sort();
     // wait until the new picture is written completely, not just created
@@ -294,10 +351,10 @@ test('without mediaCaptureDir nothing is saved, and pictures outside a ring are 
 
 test('the debug log gives the size of each picture HomeKit asks for after a ring (beta.31)', async () => {
   const cam = pictureCamera({ ringPreview: false });
-  const lines = [];
-  cam.log = { info() {}, warn() {}, error() {}, debug: (m) => lines.push(m) };
+  const lines: string[] = [];
+  cam.log = fake<Logging & { lines: string[] }>({ info() {}, warn() {}, error() {}, debug: (m: string) => lines.push(m) });
   await cam.snapshot({ width: 1280, height: 720 });
-  assert.deepStrictEqual(lines, [], 'nothing outside a ring');
+  assert.deepStrictEqual([...lines], [], 'nothing outside a ring'); // a copy: the assertion narrows its argument
   cam.ring();
   await cam.snapshot({ width: 640, height: 360 });
   assert.ok(lines.some((l) => /HomeKit asked for a 640x360 picture 0\.\d s after the ring; gave the idle picture/.test(l)), lines.join('\n'));
@@ -308,14 +365,14 @@ test('after an empty first keyframe, picture requests wait for the next real one
   cam.ring();
   cam.previewStarted();
   const callObj = {};
-  for (const u of [[0x67, 1], [0x68, 2], [0x65, ...Array(900).fill(0)], [0x41, 4]]) cam.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u]));
+  for (const u of [[0x67, 1], [0x68, 2], [0x65, ...Array<number>(900).fill(0)], [0x41, 4]]) cam.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u]));
   cam.previewEmptyKeyframe();
   let got;
   const t = Date.now();
   const asking = cam.snapshot({ width: 640, height: 480 }).then((b) => (got = b.toString()));
   await new Promise((r) => setTimeout(r, 50));
   assert.strictEqual(got, undefined, 'no black picture: still waiting');
-  for (const u of [[0x65, ...Array(2100).fill(5)], [0x41, 6]]) cam.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u]));
+  for (const u of [[0x65, ...Array<number>(2100).fill(5)], [0x41, 6]]) cam.previewVideo(callObj, Buffer.from([0, 0, 0, 1, ...u]));
   await asking;
   assert.strictEqual(got, 'visitor');
   assert.ok(Date.now() - t < 1000);
@@ -327,6 +384,7 @@ test('the extended wait still ends: no real keyframe gives the earlier picture, 
   cam.previewStarted();
   cam.previewEmptyKeyframe();
   const t = Date.now();
+  assert.ok(cam.pictureWait);
   cam.pictureWait.resolve(); // as the 7 s timer would
   assert.strictEqual((await cam.snapshot({ width: 640, height: 480 })).toString(), 'idle');
   assert.ok(Date.now() - t < 500);
@@ -350,7 +408,7 @@ test('stopping a view kills its ffmpeg; shutdown stops every view (2.2.0 review)
   const cam = camera();
   cam.lastVisitor = async () => undefined;
   cam.placeholderPath = async () => '/nonexistent.jpg';
-  const killed = [];
+  const killed: Array<[string, string | undefined]> = [];
   cam.spawnProcess = (what) => { const p = fakeProcess(); p.kill = (sig) => { killed.push([what, sig]); p.exitCode = 0; }; cam.spawned.push([what, p]); return p; };
   for (const id of ['ffffffff-1', 'ffffffff-2']) {
     pending(cam, id);
@@ -376,7 +434,7 @@ test('short-lived live view files are kept in Homebridge\'s storage folder; a st
     const unrelated = path.join(work, 'notes.txt');
     for (const f of [dead, ours, other, unrelated]) fs.writeFileSync(f, 'x');
     const settings = resolveSettings({ camera: true, answerMode: 'answer-on-view', host: 'h', token: 't' });
-    const cam = new DoorbellCamera({ hap, user: { storagePath: () => dir } }, quietLog(), settings, () => undefined);
+    const cam = newCamera({ hap, user: { storagePath: () => dir } }, quietLog(), settings, () => undefined);
     for (let i = 0; i < 100 && (fs.existsSync(dead) || fs.existsSync(ours)); i++) await new Promise((r) => setTimeout(r, 5));
     assert.ok(!fs.existsSync(dead), "a stopped process's picture is removed");
     assert.ok(!fs.existsSync(ours), 'a leftover with our own process id is removed');
@@ -397,7 +455,8 @@ test('talk-back: the first sound from the Home app microphone asks the view to o
   const active = { stats: { micFrames: 0 } };
   const p = { address: '127.0.0.1', ipv6: false, audioReturnPort: 50000, audioSrtp: Buffer.alloc(30) };
   cam.startTalkBack(active, p, media);
-  const talk = cam.spawned.find(([what]) => what === 'talk-back')[1];
+  const talk = cam.spawned.find(([what]) => what === 'talk-back')?.[1];
+  assert.ok(talk, 'the talk-back ffmpeg was started');
   assert.strictEqual(asked, 0, 'not before the microphone sends sound');
   talk.stdout.emit('data', Buffer.alloc(160, 0xd5));
   talk.stdout.emit('data', Buffer.alloc(160, 0xd5));
@@ -407,16 +466,17 @@ test('talk-back: the first sound from the Home app microphone asks the view to o
 
 test('a live view is answered at once, before the intercom\'s video has started (2.6.1)', async () => {
   const media = fakeMedia();
-  let release;
+  const gate: { release?: (value: unknown) => void } = {};
   const cam = camera({ talkBack: false }, media);
-  cam.getCall = () => ({ startMedia: () => new Promise((r) => (release = r)) });
+  cam.getCall = () => ({ startMedia: () => new Promise((r) => (gate.release = r)) });
   pending(cam, 'ffffffff-1');
-  const answers = [];
+  const answers: unknown[] = [];
   cam.handleStreamRequest(request('ffffffff-1'), (e) => answers.push(e));
   await new Promise((r) => setImmediate(r));
   assert.deepStrictEqual(answers, [undefined], 'HomeKit has its answer while the media is still starting');
-  assert.deepStrictEqual(cam.spawned, [], 'no ffmpeg before the media is there');
-  release(media);
+  assert.deepStrictEqual([...cam.spawned], [], 'no ffmpeg before the media is there'); // a copy: the assertion narrows its argument
+  assert.ok(gate.release);
+  gate.release(media);
   while (!cam.spawned.length) await new Promise((r) => setImmediate(r));
   assert.deepStrictEqual(cam.spawned.map(([w]) => w), ['video', 'audio']);
   await cam.stopStream('ffffffff-1', 'test');
@@ -427,7 +487,7 @@ test('a live view that fails to start after the answer is stopped in HomeKit (2.
   const cam = camera({ talkBack: false });
   let forced = 0;
   cam.controller.forceStopStreamingSession = () => forced++;
-  const answers = [];
+  const answers: unknown[] = [];
   cam.handleStreamRequest(request('99999999-1'), (e) => answers.push(e)); // never prepared
   await new Promise((r) => setImmediate(r));
   assert.deepStrictEqual(answers, [undefined]);
@@ -440,7 +500,7 @@ test('talk-back: a timeout with no sound from the Home app microphone is logged 
   const { isTalkBackTimeout } = mod_camera;
   const media = fakeMedia();
   const cam = camera({ talkBack: true }, media);
-  let expected;
+  let expected: unknown;
   cam.spawnProcess = (what, _args, isExpected) => { if (what === 'talk-back') expected = isExpected; return fakeProcess(); };
   cam.startTalkBack({ stats: { micFrames: 0 } }, { address: '127.0.0.1', ipv6: false, audioReturnPort: 50000, audioSrtp: Buffer.alloc(30) }, media);
   assert.strictEqual(expected, isTalkBackTimeout, 'the talk-back ffmpeg gets the check');
@@ -450,9 +510,9 @@ test('talk-back: a timeout with no sound from the Home app microphone is logged 
 
 test('ffmpeg output that a check expects is logged as debug, the rest as a warning (2.6.1)', async () => {
   const cam = camera();
-  delete cam.spawnProcess; // the real one, running node in place of ffmpeg
+  delete (cam as { spawnProcess?: unknown }).spawnProcess; // the real one, running node in place of ffmpeg
   Object.defineProperty(cam, 'ffmpeg', { value: process.execPath });
-  const run = (text, isExpected) => new Promise((resolve) => {
+  const run = (text: string, isExpected: (t: string) => boolean) => new Promise((resolve) => {
     cam.spawnProcess('talk-back', ['-e', `process.stderr.write(${JSON.stringify(text)})`], isExpected).on('close', resolve);
   });
   await run('Error during demuxing: Operation timed out', (t) => /timed out/.test(t));
@@ -466,9 +526,9 @@ test('ffmpeg output that a check expects is logged as debug, the rest as a warni
 
 test('Recent events: a live view is noted (with its length, or "no video"); still pictures are not', async () => {
   const settings = resolveSettings({ camera: true, answerMode: 'answer-on-view', host: 'h', token: 't' });
-  const noted = [];
-  const cam = new DoorbellCamera({ hap }, quietLog(), settings, () => undefined, (kind, text, t) => noted.push([kind, text, t]));
-  const session = (live, firstPictureAt) => ({
+  const noted: Array<[string, string, number]> = [];
+  const cam = newCamera({ hap }, quietLog(), settings, () => undefined, (kind, text, t) => noted.push([kind, text, t]));
+  const session = (live: boolean, firstPictureAt: number) => ({
     stats: { startedAt: Date.now() - 14_000, live, request: '640x360 30 fps 132 kbps', firstPictureAt, unitsToFfmpeg: 0, framesOut: 0, homekitReports: 0, micFrames: 0 },
     media: { describe: () => 'fake', end: async () => undefined },
     cleanup: [],

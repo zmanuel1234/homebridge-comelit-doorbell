@@ -10,9 +10,28 @@ import vm from 'node:vm';
 const html = fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'homebridge-ui', 'public', 'index.html'), 'utf8');
 const script = html.slice(html.lastIndexOf('<script>') + '<script>'.length, html.lastIndexOf('</script>'));
 
-function element(id) {
-  const listeners = {};
-  const classes = new Set();
+type Listener = (event: unknown) => unknown;
+type Block = Record<string, unknown>;
+
+/** A page element, as the settings page script uses it. */
+interface Element {
+  id: string;
+  innerHTML: string;
+  textContent: string;
+  value: string;
+  files: unknown[];
+  classList: { add(c: string): unknown; remove(c: string): unknown; toggle(c: string, on?: boolean): unknown; replace(a: string, b: string): unknown; contains(c: string): boolean };
+  addEventListener(type: string, f: Listener): unknown;
+  fire(type: string): Promise<void>;
+  querySelectorAll(): unknown[];
+  focus(): void;
+  select(): void;
+  click(): void;
+}
+
+function element(id: string): Element {
+  const listeners: Record<string, Listener[]> = {};
+  const classes = new Set<string>();
   return {
     id,
     innerHTML: '',
@@ -20,14 +39,14 @@ function element(id) {
     value: '',
     files: [],
     classList: {
-      add: (c) => classes.add(c),
-      remove: (c) => classes.delete(c),
-      toggle: (c, on) => (on ?? !classes.has(c) ? classes.add(c) : classes.delete(c)),
-      replace: (a, b) => classes.delete(a) && classes.add(b),
-      contains: (c) => classes.has(c),
+      add: (c: string) => classes.add(c),
+      remove: (c: string) => classes.delete(c),
+      toggle: (c: string, on?: boolean) => (on ?? !classes.has(c) ? classes.add(c) : classes.delete(c)),
+      replace: (a: string, b: string) => classes.delete(a) && classes.add(b),
+      contains: (c: string) => classes.has(c),
     },
-    addEventListener: (type, f) => ((listeners[type] ??= []).push(f)),
-    fire: async (type) => {
+    addEventListener: (type: string, f: Listener) => ((listeners[type] ??= []).push(f)),
+    fire: async (type: string) => {
       for (const f of listeners[type] ?? []) {
         await f({});
       }
@@ -40,44 +59,49 @@ function element(id) {
 }
 
 /** The page, run with `blocks` as the plugin's config. `requests` answers each request path. */
-function page(blocks, requests = {}) {
-  const els = new Map();
-  const $ = (id) => {
-    if (!els.has(id)) els.set(id, element(id));
-    return els.get(id);
+function page(blocks: Block[], requests: Record<string, (body: unknown) => unknown> = {}) {
+  const els = new Map<string, Element>();
+  const $ = (id: string): Element => {
+    let el = els.get(id);
+    if (!el) {
+      el = element(id);
+      els.set(id, el);
+    }
+    return el;
   };
-  let config = JSON.parse(JSON.stringify(blocks));
-  const toasts = [];
-  const sent = [];
-  const listeners = {};
+  const copy = (blocks: Block[]) => JSON.parse(JSON.stringify(blocks)) as Block[];
+  let config = copy(blocks);
+  const toasts: Array<[string, unknown]> = [];
+  const sent: Array<{ p: string; body: unknown }> = [];
+  const listeners: Record<string, Listener[]> = {};
   const homebridge = {
-    getPluginConfig: async () => JSON.parse(JSON.stringify(config)),
+    getPluginConfig: async () => copy(config),
     // As Homebridge: each block is merged into the one at its place; undefined clears a key.
-    updatePluginConfig: async (next) => {
+    updatePluginConfig: async (next: Block[]) => {
       config = next.map((b, i) => {
         const merged = { ...(config[i] ?? {}), ...b };
         for (const k of Object.keys(merged)) if (merged[k] === undefined) delete merged[k];
         return merged;
       });
-      for (const f of listeners.configChanged ?? []) f({ data: JSON.parse(JSON.stringify(config)) });
+      for (const f of listeners.configChanged ?? []) f({ data: copy(config) });
       return config;
     },
-    request: async (p, body) => {
+    request: async (p: string, body: unknown) => {
       sent.push({ p, body });
       return (requests[p] ?? (() => []))(body);
     },
-    addEventListener: (type, f) => ((listeners[type] ??= []).push(f)),
+    addEventListener: (type: string, f: Listener) => ((listeners[type] ??= []).push(f)),
     showSchemaForm() {},
     hideSchemaForm() {},
-    showSpinner() {},
-    hideSpinner() {},
-    toast: { success: (m) => toasts.push(['ok', m]), error: (m) => toasts.push(['error', m]), info: (m) => toasts.push(['info', m]) },
+    showSpinner(): void {},
+    hideSpinner(): void {},
+    toast: { success: (m: unknown) => toasts.push(['ok', m]), error: (m: unknown) => toasts.push(['error', m]), info: (m: unknown) => toasts.push(['info', m]) },
   };
   const context = {
     document: { getElementById: $, createElement: () => element('new') },
     homebridge,
     navigator: {},
-    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
     setTimeout,
     clearTimeout,
     Uint8Array,
@@ -90,14 +114,14 @@ function page(blocks, requests = {}) {
     JSON,
   };
   vm.runInNewContext(script, context);
-  return { $, homebridge, toasts, sent, config: () => JSON.parse(JSON.stringify(config)) };
+  return { $, homebridge, toasts, sent, config: () => copy(config) };
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 20));
 const A = { platform: 'ComelitIntercom', name: 'Front', host: '10.0.0.1', token: 'a', actuators: { Light: 'switch' } };
 const B = { platform: 'ComelitIntercom', name: 'Back', host: '10.0.0.2', token: 'b', _bridge: { username: 'BB' } };
 
-async function choose(p, name) {
+async function choose(p: ReturnType<typeof page>, name: string) {
   await settle();
   const index = p.config().findIndex((b) => b.name === name);
   p.$('which').value = String(index);
@@ -153,13 +177,15 @@ test('ui: renaming the intercom shown resets an armed Remove', async () => {
   await p.$('removeIntercom').fire('click');
   assert.strictEqual(p.$('removeIntercom').textContent, 'Remove Front?');
   const blocks = await p.homebridge.getPluginConfig();
-  blocks[0].name = 'Garden';
+  const shown = blocks[0];
+  assert.ok(shown);
+  shown.name = 'Garden';
   await p.homebridge.updatePluginConfig(blocks);
   assert.strictEqual(p.$('removeIntercom').textContent, 'Remove');
 });
 
 test('ui: a search that fails after switching says nothing, and the spinner waits for the newer one', async () => {
-  const answers = [];
+  const answers: Array<{ r: (value: unknown) => void; j: (error: Error) => void }> = [];
   let spinner = 0;
   const p = page([A, B], { '/discover': () => new Promise((r, j) => answers.push({ r, j })) });
   p.homebridge.showSpinner = () => { spinner = 1; };
@@ -170,10 +196,12 @@ test('ui: a search that fails after switching says nothing, and the spinner wait
   await choose(p, 'Back');
   const second = p.$('find').fire('click');
   await settle();
+  assert.ok(answers[0], 'the first search was sent');
   answers[0].j(new Error('timeout'));
   await first;
   assert.strictEqual(spinner, 1, 'still searching for Back');
   assert.ok(!p.toasts.some(([kind]) => kind === 'error'));
+  assert.ok(answers[1], 'the second search was sent');
   answers[1].r([]);
   await second;
   assert.strictEqual(spinner, 0);
@@ -186,20 +214,23 @@ test('ui: Add puts a new intercom in front and keeps the others', async () => {
   await p.$('addIntercom').fire('click');
   await settle();
   assert.deepStrictEqual(p.config().slice(1), [A, B]);
-  assert.strictEqual(p.config()[0].name, 'Comelit Intercom 3');
+  assert.strictEqual(p.config()[0]?.name, 'Comelit Intercom 3');
 });
 
 test('ui: a test result that arrives after switching is dropped, and cannot change the other intercom', async () => {
-  let answer;
-  const p = page([A, B], { '/test': () => new Promise((r) => (answer = r)) });
+  const pending: { answer?: (value: unknown) => void } = {};
+  const p = page([A, B], { '/test': () => new Promise((r) => (pending.answer = r)) });
   await settle();
   const running = p.$('test').fire('click');
   await settle();
   await choose(p, 'Back');
-  answer({ steps: [{ name: 'User row', ok: false, detail: 'wrong' }], subaddress: 7, diagnostics: '' });
+  assert.ok(pending.answer, 'the test was sent');
+  pending.answer({ steps: [{ name: 'User row', ok: false, detail: 'wrong' }], subaddress: 7, diagnostics: '' });
   await running;
   assert.strictEqual(p.$('result').innerHTML, '', 'nothing shown under Back');
-  assert.strictEqual(p.config()[0].subaddress, undefined);
+  const front = p.config()[0];
+  assert.ok(front);
+  assert.strictEqual(front.subaddress, undefined);
 });
 
 test('ui: the same name, or names differing only in capitals or punctuation, are flagged', async () => {
