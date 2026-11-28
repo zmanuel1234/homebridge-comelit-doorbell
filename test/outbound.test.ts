@@ -715,7 +715,7 @@ test('unlocking: an answered ring view does not count as a live view without a r
   const { call, client } = setup();
   await call.onFrame(ringFrame(call), ['SB100001']);
   const session = await started(call);
-  assert.ok(session && !call.activeCall()?.outbound, 'the ring was answered');
+  assert.ok(session && !activeOf(call).outbound, 'the ring was answered');
   session.markWatched();
   sps(client);
   assert.strictEqual(call.liveViewShowing(), false);

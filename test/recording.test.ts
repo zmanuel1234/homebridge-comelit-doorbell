@@ -535,7 +535,7 @@ test('recording with ffmpeg: fragments start with a keyframe and are no longer t
   const timer = setInterval(() => {
     const due = Math.floor(((Date.now() - started) / 1000) * 16);
     while (n < units.length && units.slice(0, n).filter((u) => [1, 5].includes(u[4] & 0x1f)).length < due) r.onCallVideo(call, units[n++]);
-    if (Date.now() - started > 3000) r.onCallAudio(call, Buffer.from(Array.from({ length: 160 }, (_, k) => (k % 2 ? 0x2a : 0xaa)))); // a loud tone
+    if (Date.now() - started > 3000) r.onCallAudio(call, Buffer.alloc(160)); // loud: A-law 0x00 is a full-scale level (the same bytes the JavaScript version sent)
     if (n >= units.length) { clearInterval(timer); r.onCallEnded(call); }
   }, 20);
   const packets: Array<{ data: Buffer; isLast: boolean }> = [];
