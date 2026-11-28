@@ -1,23 +1,34 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { VipEventListener } from '../dist/vipListener.js';
-import { CallHandler } from '../dist/call.js';
-import { openDoor } from '../dist/door.js';
-import { hex, frames, fakeClient, quietLog } from './helpers.js';
+import { VipEventListener } from '../src/vipListener.js';
+import { CallHandler, type AnswerMode } from '../src/call.js';
+import type { DeviceConfig, Door } from '../src/models.js';
+import { openDoor } from '../src/door.js';
+import { hex, frames, fake, fakeClient, internals, quietLog, type FakeClient } from './helpers.js';
+import type { IconaBridgeClient } from '../src/client.js';
+import type { Logging } from 'homebridge';
 
-const config = { aptAddress: 'SB000002', aptSubaddress: 3, doors: [], cameras: [] };
-const door = { name: 'Entrance lock', aptAddress: 'SB100001', outputIndex: 1, isActuator: false, index: 0 };
+/** The listener's private state, as the tests set it. */
+interface ListenerInternals {
+  channel: unknown;
+  running: boolean;
+  log: Logging;
+}
 
-function setup(answerMode = 'off') {
+const config = fake<DeviceConfig>({ aptAddress: 'SB000002', aptSubaddress: 3, doors: [], cameras: [] });
+const door = fake<Door>({ name: 'Entrance lock', aptAddress: 'SB100001', outputIndex: 1, isActuator: false, index: 0 });
+
+function setup(answerMode: AnswerMode = 'off') {
   const client = fakeClient();
   const log = quietLog();
-  const events = [];
-  let listener;
-  const call = new CallHandler(answerMode, 'SB0000023', 'SB000002', (f) => listener.sendFrame(f), log);
-  listener = new VipEventListener(client, config, (e) => events.push(e.eventType), log, call);
-  listener.channel = client.channel;
-  listener.running = true;
+  const events: string[] = [];
+  const holder: { listener?: VipEventListener } = {};
+  const call = new CallHandler(answerMode, 'SB0000023', 'SB000002', (f) => holder.listener?.sendFrame(f) ?? Promise.resolve(), log);
+  const listener = new VipEventListener(client, config, (e) => events.push(e.eventType), log, call);
+  holder.listener = listener;
+  internals<ListenerInternals>(listener).channel = client.channel;
+  internals<ListenerInternals>(listener).running = true;
   return { client, log, events, listener, call };
 }
 
@@ -25,7 +36,7 @@ test('an INVITE is a ring, and is acknowledged', async () => {
   const { client, events, listener } = setup();
   await listener.processMessage(frames.invite);
   assert.deepStrictEqual(events, ['doorbell_ring']);
-  assert.strictEqual(client.sent[0].subarray(0, 6).toString('hex'), '0018b696d7b5');
+  assert.strictEqual(client.sent[0]?.subarray(0, 6).toString('hex'), '0018b696d7b5');
 });
 
 test('a new connection that is not an INVITE is not a ring', async () => {
@@ -40,14 +51,15 @@ test('a release is not reported as door_opened', async () => {
   assert.deepStrictEqual(events, []);
 });
 
-async function openWithReply(listener, client, cause) {
+async function openWithReply(listener: VipEventListener, client: FakeClient & IconaBridgeClient, cause: number | null) {
   const p = openDoor(client, config, door, { listener });
   await new Promise((r) => setImmediate(r));
   const req = client.sent.at(-1);
+  assert.ok(req);
   assert.strictEqual(req[0], 0xc0);
   assert.strictEqual(req.readUInt16BE(8), 0x002d);
   if (cause !== null) {
-    await listener.processMessage(Buffer.concat([Buffer.from([0x60, 0x18, req[2] ^ 0x80, req[3], 0x90, 0xf2, 0x00, 0x03, 0x00, 0x0e, cause, 0x00]), hex('ffffffff')]));
+    await listener.processMessage(Buffer.concat([Buffer.from([0x60, 0x18, (req[2] ?? 0) ^ 0x80, req[3] ?? 0, 0x90, 0xf2, 0x00, 0x03, 0x00, 0x0e, cause, 0x00]), hex('ffffffff')]));
   }
   return p;
 }
@@ -77,11 +89,11 @@ test('handshake mode echoes the INVITE and replies with the app capabilities', a
   const data = client.sent.filter((b) => b[0] === 0x40);
   assert.strictEqual(data.length, 2);
   // echo: our side of the connection (b696), seq d7, acking their b4
-  assert.strictEqual(data[0].subarray(0, 6).toString('hex'), '4018b696d7b5');
-  assert.deepStrictEqual(data[0].subarray(8, 48), frames.invite.subarray(8, 48));
+  assert.strictEqual(data[0]?.subarray(0, 6).toString('hex'), '4018b696d7b5');
+  assert.deepStrictEqual(data[0]?.subarray(8, 48), frames.invite.subarray(8, 48));
   // capabilities: next seq d8, acking their b5
-  assert.strictEqual(data[1].subarray(0, 16).toString('hex'), '4018b696d8b600080003490027000000');
-  assert.ok(data[1].includes(Buffer.from('SB0000023\0SB000002\0', 'latin1')));
+  assert.strictEqual(data[1]?.subarray(0, 16).toString('hex'), '4018b696d8b600080003490027000000');
+  assert.ok(data[1]?.includes(Buffer.from('SB0000023\0SB000002\0', 'latin1')));
 });
 
 test('off mode never takes part in the call', async () => {
@@ -93,14 +105,14 @@ test('off mode never takes part in the call', async () => {
 
 test('debug log: the intercom\'s renewal checks and plain acknowledgements are answered and counted, not logged one by one; a ring still is (2.3.0-beta.6)', async () => {
   const { client, listener } = setup();
-  const lines = [];
-  listener.log = { ...quietLog(), debug: (m) => lines.push(m) };
-  const msg = (prefix, action) => Buffer.concat([Buffer.from([prefix & 0xff, prefix >> 8, 0x01, 0x02, 0x03, 0x04, action >> 8, action & 0xff]), hex('ffffffff'), Buffer.from('SB000002\0')]);
+  const lines: string[] = [];
+  internals<ListenerInternals>(listener).log = fake<Logging>({ ...quietLog(), debug: (m: string) => lines.push(m) });
+  const msg = (prefix: number, action: number) => Buffer.concat([Buffer.from([prefix & 0xff, prefix >> 8, 0x01, 0x02, 0x03, 0x04, action >> 8, action & 0xff]), hex('ffffffff'), Buffer.from('SB000002\0')]);
   const sentBefore = client.sent.length;
   await listener.processMessage(msg(0x1860, 0x0010)); // renewal check
   await listener.processMessage(msg(0x1800, 0x0000)); // acknowledgement
   assert.strictEqual(client.sent.length - sentBefore, 2, 'the renewal check is still answered (ACK + FIN)');
-  assert.deepStrictEqual(lines, []);
+  assert.deepStrictEqual([...lines], []); // a copy: the assertion narrows its argument
   assert.strictEqual(listener.takeRenewalChecks(), 1);
   assert.strictEqual(listener.takeRenewalChecks(), 0, 'counted from the last summary');
   await listener.processMessage(frames.invite);

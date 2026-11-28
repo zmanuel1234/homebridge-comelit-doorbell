@@ -2,21 +2,47 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { ComelitIntercomPlatform, OFFLINE_AFTER_MS } from '../dist/platform.js';
-import { quietLog, fakeApi } from './helpers.js';
+import { OFFLINE_AFTER_MS } from '../src/platform.js';
+import { fake, internals, quietLog, fakeApi, testPlatform, type FakeAccessory, type LockInternals, type SwitchInternals, type TestDeviceConfig, type TestPlatform } from './helpers.js';
+import type { ComelitIntercomPlatform } from '../src/platform.js';
+import type { Logging, PlatformAccessory } from 'homebridge';
+import type { AddressInfo } from 'node:net';
+import type { IconaBridgeClient } from '../src/client.js';
+
+/** A device configuration copied as the intercom would send it again. */
+const copyOf = (config: TestDeviceConfig) => JSON.parse(JSON.stringify(config)) as TestDeviceConfig;
+
+/** The platform and accessory, as an accessory class takes them. */
+const asPlatform = (p: TestPlatform) => fake<ComelitIntercomPlatform>(p);
+const asAccessory = (a: FakeAccessory) => fake<PlatformAccessory>(a);
+
+/** A mode switch's private parts. */
+const switchOf = (sw: object) => internals<SwitchInternals>(sw);
+
+/** A log whose lines are kept with their level. */
+type Lines = Array<[string, string]>;
+
+/** What a search found (the test fails if nothing was). */
+function found<T>(value: T | undefined): T {
+  assert.ok(value, 'found');
+  return value;
+}
+
+/** A log as the platform takes it, from one that keeps its lines. */
+const asLog = (log: object) => fake<Logging>(log);
 import mod_net from 'node:net';
-import * as mod_accessories_nextVisitorSwitch from '../dist/accessories/nextVisitorSwitch.js';
-import * as mod_camera from '../dist/camera.js';
-import * as mod_accessories_doctorModeSwitch from '../dist/accessories/doctorModeSwitch.js';
+import * as mod_accessories_nextVisitorSwitch from '../src/accessories/nextVisitorSwitch.js';
+import * as mod_camera from '../src/camera.js';
+import * as mod_accessories_doctorModeSwitch from '../src/accessories/doctorModeSwitch.js';
 import mod_fs from 'node:fs';
 import mod_path from 'node:path';
 import mod_os from 'node:os';
 
-const deviceConfig = { aptAddress: 'SB000002', aptSubaddress: 3, doors: [{ index: 0, name: 'Entrance lock', aptAddress: 'SB100001', outputIndex: 1, isActuator: false }], cameras: [] };
+const deviceConfig: TestDeviceConfig = { aptAddress: 'SB000002', aptSubaddress: 3, doors: [{ index: 0, name: 'Entrance lock', aptAddress: 'SB100001', outputIndex: 1, isActuator: false }], cameras: [] };
 
-function platform(extra = {}) {
+function platform(extra: Record<string, unknown> = {}) {
   const api = fakeApi();
-  const p = new ComelitIntercomPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Comelit Intercom', ...extra }, api);
+  const p = testPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Comelit Intercom', ...extra }, api);
   return { api, p };
 }
 
@@ -42,9 +68,11 @@ test('accessories that disappear from the intercom are removed', () => {
   assert.deepStrictEqual([...api.registered], ['uuid:homebridge-comelit-intercom-doorbell']);
 });
 
-function lockOf(p) {
+function lockOf(p: TestPlatform): LockInternals {
   p.discoverAccessories(deviceConfig);
-  return [...p.lockAccessories.values()][0];
+  const lock = [...p.lockAccessories.values()][0];
+  assert.ok(lock, 'a lock');
+  return lock;
 }
 
 test('a refused open leaves the lock Locked; a confirmed one shows Unlocked', async () => {
@@ -83,7 +111,7 @@ test('reconnects with the same doors do not rebuild or re-save the accessories',
   p.discoverAccessories(deviceConfig);
   updates = 0; // the first build notes each tile's name with it
   const lock = [...p.lockAccessories.values()][0];
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   assert.strictEqual(updates, 0);
   assert.strictEqual([...p.lockAccessories.values()][0], lock);
 });
@@ -92,13 +120,13 @@ test('a second tap while the door is opening sends one open', async () => {
   const { p } = platform({ ringWindowSeconds: 0 });
   const lock = lockOf(p);
   let opens = 0;
-  let finish;
-  p.openDoor = () => { opens++; return new Promise((r) => (finish = r)); };
+  const gate: { finish?: (result: { confirmed: boolean }) => void } = {};
+  p.openDoor = () => { opens++; return new Promise((r) => (gate.finish = r)); };
   const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
   target.set(0);
   target.set(0);
   assert.strictEqual(opens, 1);
-  finish({ confirmed: true });
+  found(gate.finish)({ confirmed: true });
   await new Promise((r) => setImmediate(r));
   target.set(0);
   assert.strictEqual(opens, 2);
@@ -111,11 +139,11 @@ test('after shutdown no reconnect is scheduled', () => {
   assert.strictEqual(p.reconnectTimer, undefined);
 });
 
-function doctor(extra) {
+function doctor(extra: Record<string, unknown>) {
   const { api, p } = platform({ doctorModeDelaySeconds: 0, ...extra });
   p.deviceConfig = deviceConfig;
   p.discoverAccessories(deviceConfig);
-  const opened = [];
+  const opened: unknown[][] = [];
   p.callHandler = { ringingCall: () => ({}), openInCall: async (door, force) => { opened.push([door.name, force]); return { confirmed: true }; } };
   const ring = async () => {
     p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
@@ -176,17 +204,17 @@ test('cached accessories answer HomeKit before the first connection (beta.26)', 
   await new Promise((r) => setImmediate(r));
   assert.strictEqual(lock.lockState, 1, 'not connected: stays Locked');
   // the first connection, with the same doors, keeps them
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   assert.strictEqual([...p.lockAccessories.values()][0], lock);
 });
 
 test('shutting down while connecting closes the new connection (beta.26)', async () => {
   const net = mod_net;
-  let closed;
-  const gone = new Promise((r) => (closed = r));
-  const server = net.createServer((s) => { s.on('close', closed); s.on('error', () => undefined); });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const { p } = platform({ host: '127.0.0.1', port: server.address().port, token: 'x' });
+  const signals: { closed?: () => void } = {};
+  const gone = new Promise<void>((r) => (signals.closed = r));
+  const server = net.createServer((s) => { s.on('close', () => signals.closed?.()); s.on('error', () => undefined); });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const { p } = platform({ host: '127.0.0.1', port: (server.address() as AddressInfo).port, token: 'x' });
   const setup = p.setupDevice();
   p.teardown();
   await setup;
@@ -209,7 +237,7 @@ test('restored accessories with two cameras in another order are not rebuilt; th
   }
   p.restoreCached();
   const lock = [...p.lockAccessories.values()][0];
-  p.discoverAccessories(JSON.parse(JSON.stringify(config)));
+  p.discoverAccessories(copyOf(config));
   assert.strictEqual([...p.lockAccessories.values()][0], lock, 'not rebuilt');
   const renamed = { ...config, doors: [{ ...deviceConfig.doors[0], name: 'Front door' }] };
   p.discoverAccessories(renamed);
@@ -218,11 +246,11 @@ test('restored accessories with two cameras in another order are not rebuilt; th
 
 test('the lock shows No Response after 30 s without the intercom, and recovers (beta.28)', () => {
   const { p } = platform({ ringWindowSeconds: 0 });
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   const lock = [...p.lockAccessories.values()][0];
   const current = lock.service.getCharacteristic(p.Characteristic.LockCurrentState);
   const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
-  const noResponse = (e) => e.hapStatus === -70402;
+  const noResponse = (e: unknown) => (e as { hapStatus?: number }).hapStatus === -70402;
   // within the grace period: normal
   assert.strictEqual(p.unreachable(), false);
   assert.strictEqual(current.get(), 1);
@@ -240,7 +268,7 @@ test('the lock shows No Response after 30 s without the intercom, and recovers (
 
 // ─── Next Visitor switch (2.1.1-beta.2) ───
 
-const nextOn = (p) => p.nextVisitor.service.getCharacteristic('on');
+const nextOn = (p: TestPlatform) => p.nextVisitor.service.getCharacteristic('on');
 
 test('next visitor: no switch unless the setting is on', () => {
   const { api } = doctor({});
@@ -293,7 +321,7 @@ test('next visitor: turns itself off at its time limit, also across a restart', 
   const { NextVisitorSwitch } = mod_accessories_nextVisitorSwitch;
   const { api, p } = platform({ nextVisitorSwitch: true });
   const acc = new api.platformAccessory('Next', 'uuid:x');
-  const sw = new NextVisitorSwitch(p, acc, 50);
+  const sw = switchOf(new NextVisitorSwitch(asPlatform(p), asAccessory(acc), 50));
   sw.service.getCharacteristic('on').set(true);
   assert.strictEqual(sw.on, true);
   await new Promise((r) => setTimeout(r, 100));
@@ -301,14 +329,14 @@ test('next visitor: turns itself off at its time limit, also across a restart', 
   // restart while on, limit not yet reached: stays on, and its timer is set again
   acc.context.on = true;
   acc.context.until = Date.now() + 60;
-  const after = new NextVisitorSwitch(p, acc, 50);
+  const after = switchOf(new NextVisitorSwitch(asPlatform(p), asAccessory(acc), 50));
   assert.strictEqual(after.on, true);
   await new Promise((r) => setTimeout(r, 120));
   assert.strictEqual(after.on, false);
   // restart after the limit passed: off at once
   acc.context.on = true;
   acc.context.until = Date.now() - 1;
-  assert.strictEqual(new NextVisitorSwitch(p, acc, 50).on, false);
+  assert.strictEqual(switchOf(new NextVisitorSwitch(asPlatform(p), asAccessory(acc), 50)).on, false);
 });
 
 test('next visitor: a rebuild of the accessories stops the old time limit', () => {
@@ -317,7 +345,7 @@ test('next visitor: a rebuild of the accessories stops the old time limit', () =
   const old = p.nextVisitor;
   assert.ok(old.timer);
   p.builtFrom = undefined;
-  p.discoverAccessories(JSON.parse(JSON.stringify({ ...deviceConfig, doors: [{ ...deviceConfig.doors[0], name: 'Front door' }] })));
+  p.discoverAccessories(copyOf({ ...deviceConfig, doors: [{ ...deviceConfig.doors[0], name: 'Front door' }] }));
   assert.notStrictEqual(p.nextVisitor, old);
   assert.strictEqual(old.timer, undefined, 'old timer cleared');
   assert.strictEqual(p.nextVisitor.on, true, 'state kept');
@@ -346,8 +374,8 @@ test('next visitor: a ring from before it was turned on does not use it up (revi
 
 test('next visitor: the log says which switch opened the door (review)', async () => {
   const { p, ring } = doctor({ doctorMode: 'switch', nextVisitorSwitch: true });
-  const lines = [];
-  p.log = { info: (m) => lines.push(m), warn() {}, error() {}, debug() {} };
+  const lines: string[] = [];
+  p.log = asLog({ info: (m: string) => lines.push(m), warn() {}, error() {}, debug() {} });
   nextOn(p).set(true);
   await ring();
   assert.ok(lines.some((l) => l.startsWith("Next visitor: opening 'Entrance lock'")), lines.join('\n'));
@@ -379,7 +407,7 @@ test('doctor mode: one open per ring even if the ring repeats during the delay (
 test('only a ring opens the unlock window, not other intercom events (2.2.0 review)', () => {
   const { p } = platform();
   for (const eventType of ['missed_call', 'door_opened', 'something_else']) {
-    p.onEvent({ eventType, aptAddress: 'SB000002' });
+    p.onEvent(fake<Parameters<TestPlatform['onEvent']>[0]>({ eventType, aptAddress: 'SB000002' }));
   }
   assert.strictEqual(p.isUnlockAllowed(), false);
   p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
@@ -390,7 +418,7 @@ test("a door the intercom no longer has leaves the plugin's lock list (2.2.0 rev
   const { p } = platform();
   p.discoverAccessories({ ...deviceConfig, doors: [...deviceConfig.doors, { index: 1, name: 'Back', aptAddress: 'SB100001', outputIndex: 2, isActuator: false }] });
   assert.strictEqual(p.lockAccessories.size, 2);
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   assert.strictEqual(p.lockAccessories.size, 1);
 });
 
@@ -398,21 +426,22 @@ test('recording: the call listener reaches a camera made after it (first connect
   const { p } = platform({ camera: true, recording: true });
   const listener = p.recordingListener(p.settings);
   assert.ok(listener, 'set even before the camera exists');
-  listener.video('call', Buffer.alloc(1)); // no camera yet: ignored
-  const heard = [];
-  p.camera = { recorder: { onCallVideo: (c) => heard.push(['video', c]), onCallEnded: (c) => heard.push(['ended', c]) } };
-  listener.video('call', Buffer.alloc(1));
-  listener.ended('call');
+  const call = fake<object>('call');
+  listener.video(call, Buffer.alloc(1)); // no camera yet: ignored
+  const heard: unknown[][] = [];
+  p.camera = { recorder: { onCallVideo: (c: unknown) => heard.push(['video', c]), onCallEnded: (c: unknown) => heard.push(['ended', c]) } };
+  listener.video(call, Buffer.alloc(1));
+  listener.ended(call);
   assert.deepStrictEqual(heard, [['video', 'call'], ['ended', 'call']]);
   assert.strictEqual(platform({ camera: true }).p.recordingListener(platform({ camera: true }).p.settings), undefined);
 });
 
 test('next visitor: turned off after the delay, while the call is being answered, still cancels (2.3.0)', async () => {
   const { p, opened } = doctor({ nextVisitorSwitch: true });
-  const asked = [];
+  const asked: Array<boolean | undefined> = [];
   p.callHandler.openInCall = async (door, force, stillWanted) => {
     nextOn(p).set(false); // turned off while answering
-    asked.push(stillWanted());
+    asked.push(stillWanted?.());
     return null; // openInCall hangs up when no longer wanted
   };
   nextOn(p).set(true);
@@ -425,20 +454,20 @@ test('next visitor: turned off after the delay, while the call is being answered
 test('the lock shows Unlocked at once while the open is on its way, and Locked again if the intercom refuses (2.3.0-beta.6)', async () => {
   const { p } = platform();
   const lock = lockOf(p);
-  let finish;
-  p.openDoor = () => new Promise((resolve, reject) => { finish = { resolve, reject }; });
+  const gate: { finish?: { resolve: (result: { confirmed: boolean }) => void; reject: (error: Error) => void } } = {};
+  p.openDoor = () => new Promise((resolve, reject) => { gate.finish = { resolve, reject }; });
   const opening = lock.triggerOpen();
   assert.strictEqual(lock.lockState, 0, 'Unlocked before the intercom answers');
-  finish.reject(new Error('intercom refused (cause 8, busy)'));
+  found(gate.finish).reject(new Error('intercom refused (cause 8, busy)'));
   await opening;
   assert.strictEqual(lock.lockState, 1, 'Locked again after a refusal');
 });
 
 test('debug log: renewals every 2 min are summed up once an hour instead of logged each time; none answered is a warning (2.3.0-beta.6)', async () => {
   const { p } = platform();
-  const lines = [];
-  const warnings = [];
-  p.log = { ...p.log, debug: (m) => lines.push(m), info: () => undefined, warn: (m) => warnings.push(m) };
+  const lines: string[] = [];
+  const warnings: string[] = [];
+  p.log = asLog({ ...p.log, debug: (m: string) => lines.push(m), info: () => undefined, warn: (m: string) => warnings.push(m) });
   p.deviceConfig = deviceConfig;
   const client = { getChannel: () => ({}), sendBinary: async () => undefined };
   await p.reregister(client);
@@ -450,7 +479,7 @@ test('debug log: renewals every 2 min are summed up once an hour instead of logg
   p.scheduleReconnect = () => undefined;
   p.onClientDisconnect(true);
   p.logRoutineSummary();
-  assert.match(lines.at(-1), /registration renewed 2 time\(s\), 2 renewal check\(s\) from the intercom answered, 0 planned reconnect\(s\)$/);
+  assert.match(lines.at(-1) ?? '', /registration renewed 2 time\(s\), 2 renewal check\(s\) from the intercom answered, 0 planned reconnect\(s\)$/);
   assert.deepStrictEqual(warnings, []);
   await p.reregister(client);
   p.logRoutineSummary();
@@ -473,12 +502,12 @@ test('lock: an earlier open\'s relock doesn\'t show Locked while a second open i
   p.openDoor = async () => ({ confirmed: true });
   await lock.triggerOpen(); // relock due in 3 s
   t.mock.timers.tick(1000);
-  let finish;
-  p.openDoor = () => new Promise((resolve) => { finish = resolve; });
+  const gate: { finish?: (result: { confirmed: boolean }) => void } = {};
+  p.openDoor = () => new Promise((resolve) => { gate.finish = resolve; });
   const second = lock.triggerOpen();
   t.mock.timers.tick(2500); // past the first open's relock
   assert.strictEqual(lock.lockState, 0, 'still Unlocked during the second open');
-  finish({ confirmed: true });
+  found(gate.finish)({ confirmed: true });
   await second;
   t.mock.timers.tick(3000);
   assert.strictEqual(lock.lockState, 1);
@@ -486,7 +515,7 @@ test('lock: an earlier open\'s relock doesn\'t show Locked while a second open i
 
 test('buzzes per unlock: the release is sent openRepeat times, openRepeatSeconds apart; a later failure does not stop the rest', async () => {
   const { p } = platform({ openRepeat: 3, openRepeatSeconds: 1 });
-  const at = [];
+  const at: number[] = [];
   let n = 0;
   p.openOnce = async () => {
     at.push(Date.now());
@@ -519,7 +548,7 @@ test('buzzes per unlock: a refused first open sends no more; the default is one 
 
 test('buzzes per unlock: doctor mode spaces its buzzes start to start too', async () => {
   const { p } = doctor({ doctorMode: 'always', openRepeat: 2, openRepeatSeconds: 1 });
-  const at = [];
+  const at: number[] = [];
   p.callHandler.openInCall = async () => {
     at.push(Date.now());
     await new Promise((r) => setTimeout(r, 400)); // answering and the open's confirmation take a moment
@@ -540,7 +569,7 @@ test('buzzes per unlock: the time between buzzes is capped at 15 s', () => {
 
 test('the lock during a live view without a ring: all its buzzes inside one pause of the view, with the busy retry', async () => {
   const { p } = platform({ openRepeat: 3, openRepeatSeconds: 1 });
-  const events = [];
+  const events: string[] = [];
   p.callHandler = {
     ringingCall: () => undefined,
     openWithLiveViewPaused: async (open) => { events.push('pause'); const r = await open(); events.push('resume'); return r; },
@@ -551,9 +580,9 @@ test('the lock during a live view without a ring: all its buzzes inside one paus
 });
 
 test('the lock: a ring is not paused around (opened inside the ring); no live view: the normal way', async () => {
-  for (const [ring, paused] of [[{}, null], [undefined, null]]) {
+  for (const [ring, paused] of [[{}, null], [undefined, null]] as Array<[object | undefined, null]>) {
     const { p } = platform();
-    const events = [];
+    const events: string[] = [];
     p.callHandler = { ringingCall: () => ring, openWithLiveViewPaused: async (open) => (events.push('pause'), paused === null ? null : open()) };
     p.openOnce = async (door, retryBusy) => { events.push(`open retry=${retryBusy}`); return { confirmed: true }; };
     await p.openDoor(deviceConfig.doors[0]);
@@ -565,7 +594,7 @@ test("doctor mode's extra buzzes never pause a live view", async () => {
   const { p } = doctor({ doctorMode: 'always', openRepeat: 2, openRepeatSeconds: 1 });
   let paused = 0;
   p.callHandler.openWithLiveViewPaused = async () => { paused++; return null; };
-  const retries = [];
+  const retries: Array<boolean | undefined> = [];
   p.openOnce = async (door, retryBusy) => { retries.push(retryBusy); return { confirmed: true }; };
   p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
   await new Promise((r) => setTimeout(r, 1500));
@@ -574,12 +603,12 @@ test("doctor mode's extra buzzes never pause a live view", async () => {
 });
 
 test("an actuator's unconfirmed open is logged as info (actuators never confirm), an entrance's as a warning", async () => {
-  const lines = [];
-  const log = Object.assign((...a) => lines.push(['log', a.join(' ')]), {
-    info: (m) => lines.push(['info', m]), warn: (m) => lines.push(['warn', m]), error: (m) => lines.push(['error', m]), debug: () => undefined, success: () => undefined,
+  const lines: Lines = [];
+  const log = Object.assign((...a: string[]) => lines.push(['log', a.join(' ')]), {
+    info: (m: string) => lines.push(['info', m]), warn: (m: string) => lines.push(['warn', m]), error: (m: string) => lines.push(['error', m]), debug: () => undefined, success: () => undefined,
   });
   const api = fakeApi();
-  const p = new ComelitIntercomPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom' }, api);
+  const p = testPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom' }, api);
   p.discoverAccessories({ ...deviceConfig, doors: [{ ...deviceConfig.doors[0], name: 'Actuator', isActuator: true }] });
   const lock = [...p.lockAccessories.values()][0];
   p.openDoor = async () => ({ confirmed: false });
@@ -607,7 +636,7 @@ test('unlock: a live view without a ring counts like a ring (while it shows the 
 test('unlock: refused outside a ring and a live view (the message says so), allowed while a live view shows the entrance', () => {
   const { p } = platform();
   const lock = lockOf(p);
-  const warnings = [];
+  const warnings: string[] = [];
   p.log.warn = (m) => warnings.push(m);
   let opened = 0;
   lock.triggerOpen = async () => { opened++; };
@@ -627,7 +656,7 @@ test('doctor mode switch: turns itself off at its time limit, also across a rest
   const { DoctorModeSwitch } = mod_accessories_doctorModeSwitch;
   const { api, p } = platform({ doctorMode: 'switch' });
   const acc = new api.platformAccessory('Doctor', 'uuid:d');
-  const sw = new DoctorModeSwitch(p, acc, 50);
+  const sw = switchOf(new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 50));
   sw.service.getCharacteristic('on').set(true);
   assert.strictEqual(sw.on, true);
   assert.ok(acc.context.until > Date.now(), 'time limit kept');
@@ -637,22 +666,22 @@ test('doctor mode switch: turns itself off at its time limit, also across a rest
   // restart while on, limit not yet reached: stays on until it
   acc.context.on = true;
   acc.context.until = Date.now() + 60;
-  const after = new DoctorModeSwitch(p, acc, 50);
+  const after = switchOf(new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 50));
   assert.strictEqual(after.on, true);
   await new Promise((r) => setTimeout(r, 120));
   assert.strictEqual(after.on, false);
   // restart after the limit passed: off at once
   acc.context.on = true;
   acc.context.until = Date.now() - 1;
-  assert.strictEqual(new DoctorModeSwitch(p, acc, 50).on, false);
+  assert.strictEqual(switchOf(new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 50)).on, false);
   // a limit stored with a longer setting: never more than the configured limit
   acc.context.on = true;
   acc.context.until = Date.now() + 60_000;
-  const capped = new DoctorModeSwitch(p, acc, 50);
+  const capped = switchOf(new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 50));
   await new Promise((r) => setTimeout(r, 100));
   assert.strictEqual(capped.on, false, 'capped at the current limit');
   // 0: no time limit
-  const never = new DoctorModeSwitch(p, acc, 0);
+  const never = switchOf(new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 0));
   never.service.getCharacteristic('on').set(true);
   assert.strictEqual(acc.context.until, undefined);
   await new Promise((r) => setTimeout(r, 80));
@@ -665,7 +694,7 @@ test('doctor mode switch: on from before the update (no time limit stored) gets 
   const { api, p } = platform({ doctorMode: 'switch' });
   const acc = new api.platformAccessory('Doctor', 'uuid:d');
   acc.context.on = true; // 2.4.0 kept only this
-  const sw = new DoctorModeSwitch(p, acc, 50);
+  const sw = switchOf(new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 50));
   assert.strictEqual(sw.on, true, 'not turned off at once');
   assert.ok(acc.context.until > Date.now());
   await new Promise((r) => setTimeout(r, 100));
@@ -673,7 +702,7 @@ test('doctor mode switch: on from before the update (no time limit stored) gets 
   // a limit stored earlier, now set to 0: stays on, the stored limit dropped
   acc.context.on = true;
   acc.context.until = Date.now() - 1;
-  const zero = new DoctorModeSwitch(p, acc, 0);
+  const zero = switchOf(new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 0));
   assert.strictEqual(zero.on, true);
   assert.strictEqual(acc.context.until, undefined);
 });
@@ -713,14 +742,14 @@ test('contact sensors: the sensor follows the time limit, and is removed when th
   const { DoctorModeSwitch } = mod_accessories_doctorModeSwitch;
   const { api, p } = platform({ doctorMode: 'switch' });
   const acc = new api.platformAccessory('Doctor', 'uuid:d');
-  const sw = new DoctorModeSwitch(p, acc, 50, true);
+  const sw = switchOf(new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 50, true));
   const sensor = acc.getService('cs').getCharacteristic(p.Characteristic.ContactSensorState);
   sw.service.getCharacteristic('on').set(true);
   assert.strictEqual(sensor.value, 1);
   await new Promise((r) => setTimeout(r, 100));
   assert.strictEqual(sensor.value, 0, 'time limit: Closed');
   // restored from the cache with the setting off: the sensor goes
-  new DoctorModeSwitch(p, acc, 50, false);
+  new DoctorModeSwitch(asPlatform(p), asAccessory(acc), 50, false);
   assert.strictEqual(acc.getService('cs'), undefined);
 });
 
@@ -739,9 +768,9 @@ const stairLight = { index: 1, name: 'Stair Light', aptAddress: 'SBIO0255', outp
 const withLight = { ...deviceConfig, doors: [deviceConfig.doors[0], stairLight] };
 
 function logged() {
-  const lines = [];
-  const log = Object.assign((...a) => lines.push(['log', a.join(' ')]), {
-    info: (m) => lines.push(['info', m]), warn: (m) => lines.push(['warn', m]), error: (m) => lines.push(['error', m]), debug: () => undefined, success: () => undefined,
+  const lines: Lines = [];
+  const log = Object.assign((...a: string[]) => lines.push(['log', a.join(' ')]), {
+    info: (m: string) => lines.push(['info', m]), warn: (m: string) => lines.push(['warn', m]), error: (m: string) => lines.push(['error', m]), debug: () => undefined, success: () => undefined,
   });
   return { lines, log };
 }
@@ -749,7 +778,7 @@ function logged() {
 test('actuators: one set to light is a lightbulb that sends its command at any time, then shows Off', async () => {
   const { lines, log } = logged();
   const api = fakeApi();
-  const p = new ComelitIntercomPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: '  stair   light ', type: 'light' }] }, api);
+  const p = testPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: '  stair   light ', type: 'light' }] }, api);
   p.discoverAccessories(withLight);
   assert.deepStrictEqual([...api.registered].sort(), [
     'uuid:homebridge-comelit-intercom-actuator-1', 'uuid:homebridge-comelit-intercom-doorbell', 'uuid:homebridge-comelit-intercom-lock-0',
@@ -757,7 +786,7 @@ test('actuators: one set to light is a lightbulb that sends its command at any t
   assert.strictEqual(p.lockAccessories.size, 1, 'only the entrance is a lock');
   const acc = p.accessories.get('uuid:homebridge-comelit-intercom-actuator-1');
   const on = acc.getService('lb').getCharacteristic('on');
-  const sent = [];
+  const sent: unknown[] = [];
   p.openOnce = async (door) => { sent.push(door.name); return { confirmed: false }; };
   assert.strictEqual(p.isUnlockAllowed(), false, 'no ring');
   on.set(true);
@@ -777,7 +806,7 @@ test('actuators: one set to light is a lightbulb that sends its command at any t
 test('actuators: a failed command is logged and the button shows Off', async () => {
   const { lines, log } = logged();
   const api = fakeApi();
-  const p = new ComelitIntercomPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: 'Stair Light', type: 'switch' }] }, api);
+  const p = testPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: 'Stair Light', type: 'switch' }] }, api);
   p.discoverAccessories(withLight);
   const on = p.accessories.get('uuid:homebridge-comelit-intercom-actuator-1').getService('sw').getCharacteristic('on');
   p.openOnce = async () => { throw new Error('Not connected'); };
@@ -796,7 +825,7 @@ test('actuators: doctor mode and Next Visitor never use one shown as a switch or
 
   const only = doctor({ doctorMode: 'always', actuators: [{ name: 'Stair Light', type: 'light' }] });
   only.p.deviceConfig = { ...deviceConfig, doors: [stairLight] };
-  const sent = [];
+  const sent: unknown[] = [];
   only.p.openOnce = async (d) => { sent.push(d.name); return { confirmed: true }; };
   await only.ring();
   assert.deepStrictEqual(only.opened, []);
@@ -816,7 +845,7 @@ test('actuators: lock stays the default; pressActuator refuses locks and entranc
 test('actuators: changing the type rebuilds, and a switch turned light keeps one service', () => {
   const api = fakeApi();
   const cfg = { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: 'Stair Light', type: 'switch' }] };
-  const p = new ComelitIntercomPlatform(quietLog(), cfg, api);
+  const p = testPlatform(quietLog(), cfg, api);
   p.discoverAccessories(withLight);
   const acc = p.accessories.get('uuid:homebridge-comelit-intercom-actuator-1');
   assert.ok(acc.getService('sw'));
@@ -832,7 +861,7 @@ test('actuators: changing the type rebuilds, and a switch turned light keeps one
 
 test('actuators: a name that matches no actuator is reported, with the actuators the intercom has', () => {
   const { lines, log } = logged();
-  const p = new ComelitIntercomPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: 'Stairs', type: 'light' }] }, fakeApi());
+  const p = testPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: 'Stairs', type: 'light' }] }, fakeApi());
   p.discoverAccessories(withLight);
   assert.ok(lines.some(([l, m]) => l === 'warn' && /no actuator named 'stairs' on the intercom \(its actuators: 'Stair Light'\)/.test(m)), JSON.stringify(lines));
 });
@@ -840,7 +869,7 @@ test('actuators: a name that matches no actuator is reported, with the actuators
 test('actuators: a relay saved before a restart is checked against the intercom before sending', async () => {
   const { p } = platform({ actuators: [{ name: 'Stair Light', type: 'switch' }] });
   p.discoverAccessories(withLight); // as restored from the cache
-  const sent = [];
+  const sent: unknown[] = [];
   p.openOnce = async (d) => { sent.push(d.outputIndex); return { confirmed: true }; };
   p.deviceConfig = { ...deviceConfig, doors: [deviceConfig.doors[0], { ...stairLight, outputIndex: 3 }] }; // moved since
   await assert.rejects(p.pressActuator(stairLight), /no longer has this actuator as saved/);
@@ -851,7 +880,7 @@ test('actuators: a relay saved before a restart is checked against the intercom 
 
 test('actuators: two actuators with the listed name are reported', () => {
   const { lines, log } = logged();
-  const p = new ComelitIntercomPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: 'Stair Light', type: 'light' }] }, fakeApi());
+  const p = testPlatform(log, { platform: 'ComelitIntercom', name: 'Comelit Intercom', actuators: [{ name: 'Stair Light', type: 'light' }] }, fakeApi());
   p.discoverAccessories({ ...withLight, doors: [...withLight.doors, { ...stairLight, index: 2, outputIndex: 1 }] });
   assert.ok(lines.some(([l, m]) => l === 'warn' && /more than one actuator is named 'stair light'/.test(m)), JSON.stringify(lines));
 });
@@ -862,14 +891,14 @@ const withCamera = { ...deviceConfig, cameras: [{ id: 'c1', name: 'Gate camera',
 
 test('the ring sensor and cameras answer No Response after 30 s without the intercom, and recover', () => {
   const { p } = platform();
-  p.discoverAccessories(JSON.parse(JSON.stringify(withCamera)));
+  p.discoverAccessories(copyOf(withCamera));
   const ring = p.doorbellAccessory.sensor.getCharacteristic('md');
-  const cam = p.cameraAccessories[0].service.getCharacteristic('md');
+  const cam = found(p.cameraAccessories[0]).service.getCharacteristic('md');
   assert.strictEqual(ring.get(), false);
   assert.strictEqual(cam.get(), false);
   p.downSince = Date.now() - 31_000;
-  assert.throws(() => ring.get(), (e) => e.hapStatus === -70402);
-  assert.throws(() => cam.get(), (e) => e.hapStatus === -70402);
+  assert.throws(() => ring.get(), (e) => (e as { hapStatus?: number }).hapStatus === -70402);
+  assert.throws(() => cam.get(), (e) => (e as { hapStatus?: number }).hapStatus === -70402);
   // back: the state is sent again
   p.downSince = undefined;
   p.refreshReachability();
@@ -882,7 +911,7 @@ test('the ring sensor and cameras answer No Response after 30 s without the inte
 
 test('going offline opens the Offline sensor once the 2 minutes are up (timer)', async () => {
   const { p } = platform({ offlineSensor: true });
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   const state = p.offlineSensor.service.getCharacteristic(p.Characteristic.ContactSensorState);
   p.downSince = Date.now() - OFFLINE_AFTER_MS;
   p.watchDown();
@@ -897,7 +926,7 @@ test('markDown keeps the first moment the connection went down', () => {
   p.downSince = undefined;
   p.markDown();
   const first = p.downSince;
-  assert.ok(first > 0);
+  assert.ok(first !== undefined && first > 0);
   p.downSince = first - 5_000;
   p.markDown();
   assert.strictEqual(p.downSince, first - 5_000);
@@ -906,11 +935,11 @@ test('markDown keeps the first moment the connection went down', () => {
 
 test('offline sensor: only when turned on; Open after 2 minutes away, Closed when back', () => {
   const off = platform();
-  off.p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  off.p.discoverAccessories(copyOf(deviceConfig));
   assert.ok(![...off.api.registered].some((u) => u.includes('offline')));
 
   const { p, api } = platform({ offlineSensor: true });
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   assert.ok(api.registered.has('uuid:homebridge-comelit-intercom-offline'));
   const state = p.offlineSensor.service.getCharacteristic(p.Characteristic.ContactSensorState);
   p.downSince = undefined;
@@ -929,50 +958,50 @@ test('offline sensor: only when turned on; Open after 2 minutes away, Closed whe
 
 test('offline sensor: turning the setting off removes it', () => {
   const { p, api } = platform({ offlineSensor: true });
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   p.settings.offlineSensor = false;
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   assert.ok(![...api.registered].some((u) => u.includes('offline')));
   assert.strictEqual(p.offlineSensor, undefined);
 });
 
-function infoClient(reply, existing) {
-  const sent = [];
+function infoClient(reply: object, existing: boolean) {
+  const sent: Array<Record<string, unknown>> = [];
   const channel = { name: 'INFO', isOpen: true };
   return {
     sent,
     opened: 0,
     closed: 0,
-    getChannel(name) { return existing && name === 'INFO' ? channel : undefined; },
+    getChannel(name: string) { return existing && name === 'INFO' ? channel : undefined; },
     async openChannel() { this.opened++; return channel; },
     async closeChannel() { this.closed++; },
-    async sendJson(_ch, msg) { sent.push(msg); if (reply instanceof Error) { throw reply; } return reply; },
+    async sendJson(_ch: unknown, msg: Record<string, unknown>) { sent.push(msg); if (reply instanceof Error) { throw reply; } return reply; },
   };
 }
 
 test('firmware: the intercom version goes on every accessory, also ones added later', async () => {
   const { p, api } = platform({ offlineSensor: true });
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   const client = infoClient({ model: 'MSVU', version: '2.1.0' }, true);
-  await p.readFirmware(client);
+  await p.readFirmware(fake<IconaBridgeClient>(client));
   assert.strictEqual(client.opened, 0, 'reuses the open INFO channel');
   assert.strictEqual(client.closed, 0, 'and leaves it open for the keepalive');
-  assert.strictEqual(client.sent[0].message, 'server-info');
+  assert.strictEqual(client.sent[0]?.message, 'server-info');
   assert.strictEqual(p.firmware, '2.1.0');
   for (const a of p.accessories.values()) {
     assert.strictEqual(a.getService('info').getCharacteristic('fw').value, '2.1.0', a.displayName);
   }
-  p.discoverAccessories(JSON.parse(JSON.stringify(withCamera)));
-  const cam = [...p.accessories.values()].find((a) => a.UUID.includes('camera-c1'));
+  p.discoverAccessories(copyOf(withCamera));
+  const cam = found([...p.accessories.values()].find((a) => a.UUID.includes('camera-c1')));
   assert.strictEqual(cam.getService('info').getCharacteristic('fw').value, '2.1.0');
   assert.ok(api.registered.has('uuid:homebridge-comelit-intercom-offline'));
 });
 
 test('firmware: a version HomeKit cannot take, or no answer, leaves the row alone', async () => {
   const { p } = platform();
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   const bad = infoClient({ version: '2.1.0-rc1' }, false);
-  await p.readFirmware(bad);
+  await p.readFirmware(fake<IconaBridgeClient>(bad));
   assert.strictEqual(bad.opened, 1);
   assert.strictEqual(bad.closed, 1, 'its own channel is closed again');
   assert.strictEqual(p.firmware, '', 'not asked again');
@@ -980,10 +1009,10 @@ test('firmware: a version HomeKit cannot take, or no answer, leaves the row alon
     assert.strictEqual(a.getService('info').getCharacteristic('fw').value, undefined);
   }
   const { p: p2 } = platform();
-  p2.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
-  await p2.readFirmware(infoClient(new Error('timeout'), true));
+  p2.discoverAccessories(copyOf(deviceConfig));
+  await p2.readFirmware(fake<IconaBridgeClient>(infoClient(new Error('timeout'), true)));
   assert.strictEqual(p2.firmware, undefined, 'asked again on the next connection');
-  await p2.readFirmware(infoClient(new Error('timeout'), true));
+  await p2.readFirmware(fake<IconaBridgeClient>(infoClient(new Error('timeout'), true)));
   assert.strictEqual(p2.firmwareTries, 2, 'then no more');
 });
 
@@ -991,17 +1020,17 @@ test('firmware: a version HomeKit cannot take, or no answer, leaves the row alon
 
 test('names: a new Name renames the tiles named by the plugin, not ones renamed in the Home app', () => {
   const api = fakeApi();
-  const cache = new Map();
-  const start = (name) => {
-    const p = new ComelitIntercomPlatform(quietLog(), { platform: 'ComelitIntercom', name, doctorMode: 'switch', doctorModeSensor: true, offlineSensor: true }, api);
+  const cache = new Map<string, FakeAccessory>();
+  const start = (name: string) => {
+    const p = testPlatform(quietLog(), { platform: 'ComelitIntercom', name, doctorMode: 'switch', doctorModeSensor: true, offlineSensor: true }, api);
     for (const a of cache.values()) p.configureAccessory(a);
     const register = api.registerPlatformAccessories;
-    api.registerPlatformAccessories = (pl, n, accs) => { for (const a of accs) cache.set(a.UUID, a); register(pl, n, accs); };
-    p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+    api.registerPlatformAccessories = (pl: string, n: string, accs: FakeAccessory[]) => { for (const a of accs) cache.set(a.UUID, a); register(pl, n, accs); };
+    p.discoverAccessories(copyOf(deviceConfig));
     api.registerPlatformAccessories = register;
     return p;
   };
-  const shown = (seed, svc) => cache.get(`uuid:homebridge-comelit-intercom-${seed}`).getService(svc).getCharacteristic('cn').value;
+  const shown = (seed: string, svc: string) => found(cache.get(`uuid:homebridge-comelit-intercom-${seed}`)).getService(svc).getCharacteristic('cn').value;
   start('Comelit Intercom');
   // first start: only noted, nothing renamed
   assert.strictEqual(shown('doorbell', 'motion'), undefined);
@@ -1010,17 +1039,17 @@ test('names: a new Name renames the tiles named by the plugin, not ones renamed 
   assert.strictEqual(shown('offline', 'cs'), 'Intercom Offline');
   assert.strictEqual(shown('doctor-mode', 'sw'), 'Intercom Doctor Mode');
   assert.strictEqual(shown('doctor-mode', 'cs'), 'Intercom Doctor Mode Sensor');
-  assert.strictEqual(cache.get('uuid:homebridge-comelit-intercom-doorbell').displayName, 'Intercom');
+  assert.strictEqual(found(cache.get('uuid:homebridge-comelit-intercom-doorbell')).displayName, 'Intercom');
   assert.strictEqual(shown('lock-0', 'lock'), undefined, "the door's name didn't change");
   // renamed in the Home app, now that the plugin has a ConfiguredName on them: kept
-  cache.get('uuid:homebridge-comelit-intercom-offline').getService('cs').getCharacteristic('cn').value = 'Intercom gone';
-  cache.get('uuid:homebridge-comelit-intercom-doctor-mode').getService('sw').getCharacteristic('cn').value = 'Doctor';
+  found(cache.get('uuid:homebridge-comelit-intercom-offline')).getService('cs').getCharacteristic('cn').value = 'Intercom gone';
+  found(cache.get('uuid:homebridge-comelit-intercom-doctor-mode')).getService('sw').getCharacteristic('cn').value = 'Doctor';
   start('Front');
   assert.strictEqual(shown('doorbell', 'motion'), 'Front');
   assert.strictEqual(shown('offline', 'cs'), 'Intercom gone', 'renamed in Home: kept');
   assert.strictEqual(shown('doctor-mode', 'sw'), 'Doctor');
   assert.strictEqual(shown('doctor-mode', 'cs'), 'Front Doctor Mode Sensor', 'its sensor still follows');
-  assert.strictEqual(cache.get('uuid:homebridge-comelit-intercom-doctor-mode').displayName, 'Intercom Doctor Mode', 'kept with its tile');
+  assert.strictEqual(found(cache.get('uuid:homebridge-comelit-intercom-doctor-mode')).displayName, 'Intercom Doctor Mode', 'kept with its tile');
 });
 
 test('names: Recent events from before a Name change are taken over at the next start', () => {
@@ -1028,24 +1057,24 @@ test('names: Recent events from before a Name change are taken over at the next 
   const dir = fs.mkdtempSync(mod_path.join(mod_os.tmpdir(), 'names-'));
   const api = fakeApi();
   api.user = { storagePath: () => dir };
-  let launched;
-  api.on = (event, f) => { if (event === 'didFinishLaunching') launched = f; };
-  const p1 = new ComelitIntercomPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Comelit Intercom' }, api);
-  p1.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
-  const bell = [...p1.accessories.values()].find((a) => a.UUID.endsWith('-doorbell'));
+  const hooks: { launched?: () => void } = {};
+  api.on = fake<typeof api.on>((event: string, f: () => void) => { if (event === 'didFinishLaunching') hooks.launched = f; });
+  const p1 = testPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Comelit Intercom' }, api);
+  p1.discoverAccessories(copyOf(deviceConfig));
+  const bell = found([...p1.accessories.values()].find((a) => a.UUID.endsWith('-doorbell')));
   assert.strictEqual(bell.context.intercomName, 'Comelit Intercom');
   fs.writeFileSync(mod_path.join(dir, 'comelit-doorbell-events.json'), JSON.stringify([{ t: Date.now() - 5000, kind: 'ring', text: 'Ring' }]));
-  const p2 = new ComelitIntercomPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Intercom' }, api);
+  const p2 = testPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Intercom' }, api);
   p2.configureAccessory(bell);
   p2.setupDevice = async () => {};
-  launched();
+  found(hooks.launched)();
   assert.ok(p2.events.list().some((e) => e.kind === 'ring'), 'the old ring is listed under the new Name');
   p2.clearDownTimers();
 });
 
 test('names: a door renamed on the intercom renames its lock', () => {
   const { p, api } = platform();
-  p.discoverAccessories(JSON.parse(JSON.stringify(deviceConfig)));
+  p.discoverAccessories(copyOf(deviceConfig));
   p.discoverAccessories({ ...deviceConfig, doors: [{ ...deviceConfig.doors[0], name: 'Front gate' }] });
   const lock = [...p.lockAccessories.values()][0];
   assert.strictEqual(lock.service.getCharacteristic('cn').value, 'Front gate');

@@ -2,22 +2,22 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import net from 'node:net';
-import { IconaBridgeClient } from '../dist/client.js';
-import { CallHandler } from '../dist/call.js';
-import { reconnectDelay, resolveSettings } from '../dist/config.js';
-import { quietLog } from './helpers.js';
+import { IconaBridgeClient } from '../src/client.js';
+import { CallHandler } from '../src/call.js';
+import { reconnectDelay, resolveSettings } from '../src/config.js';
+import { internals, quietLog } from './helpers.js';
 
 /** A TCP server that accepts and stays silent, so the client's lease timer is all that acts. */
 async function silentServer() {
-  const sockets = [];
+  const sockets: net.Socket[] = [];
   const server = net.createServer((s) => sockets.push(s));
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { port: server.address().port, close: () => { sockets.forEach((s) => s.destroy()); server.close(); } };
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  return { port: (server.address() as net.AddressInfo).port, close: () => { sockets.forEach((s) => s.destroy()); server.close(); } };
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Waits until `cond()` is true (polling), so slow CI machines don't make the tests flaky. */
-async function waitFor(cond, ms = 3000) {
+async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
   const end = Date.now() + ms;
   while (!cond()) {
     if (Date.now() > end) {
@@ -30,7 +30,7 @@ async function waitFor(cond, ms = 3000) {
 test('reconnect lease: the client reconnects at the interval and says it was planned', async () => {
   const srv = await silentServer();
   const client = new IconaBridgeClient('127.0.0.1', srv.port, quietLog(), { intervalMs: 50, mode: 'reconnect', recycleMs: 1e9 });
-  const calls = [];
+  const calls: boolean[] = [];
   client.setDisconnectCallback((planned) => calls.push(planned));
   await client.connect();
   await waitFor(() => calls.length > 0);
@@ -45,7 +45,7 @@ test('in-place lease: re-registers on the open connection, then reconnects after
   const client = new IconaBridgeClient('127.0.0.1', srv.port, quietLog(), {
     intervalMs: 40, mode: 'inplace', recycleMs: 600, reregister: async () => { reregs++; },
   });
-  const calls = [];
+  const calls: boolean[] = [];
   client.setDisconnectCallback((planned) => calls.push(planned));
   await client.connect();
   await waitFor(() => reregs >= 1);
@@ -63,7 +63,7 @@ test('a planned reconnect waits while a call is busy', async () => {
   const client = new IconaBridgeClient('127.0.0.1', srv.port, quietLog(), {
     intervalMs: 30, mode: 'reconnect', recycleMs: 1e9, isBusy: () => busy, busyRecheckMs: 20,
   });
-  const calls = [];
+  const calls: boolean[] = [];
   client.setDisconnectCallback((planned) => calls.push(planned));
   await client.connect();
   await sleep(250);
@@ -79,7 +79,7 @@ test('a planned reconnect waits while a call is busy', async () => {
 test('a dropped connection is reported as not planned', async () => {
   const srv = await silentServer();
   const client = new IconaBridgeClient('127.0.0.1', srv.port, quietLog());
-  const calls = [];
+  const calls: boolean[] = [];
   client.setDisconnectCallback((planned) => calls.push(planned));
   await client.connect();
   srv.close();
@@ -91,17 +91,18 @@ test('a dropped connection is reported as not planned', async () => {
 test('CallHandler.busy: only an answered call, or one with media, counts', () => {
   const h = new CallHandler('answer-on-view', 'SB000002', 'SB000001', async () => undefined, quietLog());
   assert.strictEqual(h.busy(), false);
+  const calls = internals<{ calls: Map<number, object> }>(h).calls;
   const call = { answered: false, ended: false, born: Date.now() };
-  h.calls.set(1, call);
+  calls.set(1, call);
   assert.strictEqual(h.busy(), false, 'ringing but not answered');
   call.answered = true;
   assert.strictEqual(h.busy(), true);
   call.ended = true;
   assert.strictEqual(h.busy(), false);
-  h.calls.set(2, { answered: false, ended: false, born: Date.now(), mediaStarting: Promise.resolve() });
+  calls.set(2, { answered: false, ended: false, born: Date.now(), mediaStarting: Promise.resolve() });
   assert.strictEqual(h.busy(), true, 'media starting');
-  h.calls.clear();
-  h.calls.set(3, { answered: true, ended: false, born: Date.now() - 10 * 60_000 });
+  calls.clear();
+  calls.set(3, { answered: true, ended: false, born: Date.now() - 10 * 60_000 });
   assert.strictEqual(h.busy(), false, 'a stale call without media does not hold the reconnect');
 });
 
@@ -110,7 +111,7 @@ test('a planned reconnect stops waiting after maxBusyWaitMs', async () => {
   const client = new IconaBridgeClient('127.0.0.1', srv.port, quietLog(), {
     intervalMs: 30, mode: 'reconnect', recycleMs: 1e9, isBusy: () => true, busyRecheckMs: 20, maxBusyWaitMs: 60,
   });
-  const calls = [];
+  const calls: boolean[] = [];
   client.setDisconnectCallback((planned) => calls.push(planned));
   await client.connect();
   await waitFor(() => calls.length > 0);

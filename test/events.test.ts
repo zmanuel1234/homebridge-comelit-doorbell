@@ -5,11 +5,9 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EventLog, readEvents, describeEvents, EVENTS_FILE } from '../dist/events.js';
-import { ComelitIntercomPlatform } from '../dist/platform.js';
-import { quietLog, fakeApi } from './helpers.js';
-import * as mod_events from '../dist/events.js';
-import * as mod_config from '../dist/config.js';
+import { EventLog, readEvents, describeEvents, EVENTS_FILE } from '../src/events.js';
+import { quietLog, fakeApi, settingsFrom, testPlatform, uiMessage, type UiReply } from './helpers.js';
+import * as mod_events from '../src/events.js';
 import mod_child_process from 'node:child_process';
 import mod_os from 'node:os';
 
@@ -49,15 +47,14 @@ test('event log: kept by days (30 by default), with a cap; old events go at star
 });
 
 test('event log: the days setting (eventHistoryDays), 1 to 365, 30 by default', () => {
-  const { resolveSettings } = mod_config;
-  assert.strictEqual(resolveSettings({}).eventHistoryDays, 30);
-  assert.strictEqual(resolveSettings({ eventHistoryDays: '90' }).eventHistoryDays, 90);
+  assert.strictEqual(settingsFrom({}).eventHistoryDays, 30);
+  assert.strictEqual(settingsFrom({ eventHistoryDays: '90' }).eventHistoryDays, 90);
   for (const bad of [0, 366, 2.5, 'x']) {
-    const s = resolveSettings({ eventHistoryDays: bad });
+    const s = settingsFrom({ eventHistoryDays: bad });
     assert.strictEqual(s.eventHistoryDays, 30, String(bad));
     assert.strictEqual(s.invalid.length, 1, String(bad));
   }
-  const schema = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'config.schema.json'), 'utf8'));
+  const schema = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'config.schema.json'), 'utf8')) as { schema: { properties: { eventHistoryDays: { minimum: number; maximum: number } } } };
   assert.deepStrictEqual([schema.schema.properties.eventHistoryDays.minimum, schema.schema.properties.eventHistoryDays.maximum], [1, 365]);
 });
 
@@ -69,7 +66,7 @@ test('event log: a ring reported twice is one ring; no IP addresses; events in t
   log.add('view', 'Live view, 200 s', Date.now() - 200_000); // noted at its end, timed from its start
   const list = log.list();
   assert.deepStrictEqual(list.map((e) => e.kind), ['view', 'ring', 'open-failed']);
-  assert.strictEqual(list[2].text, "Unlock failed (Can't connect to the intercom: timeout)");
+  assert.strictEqual(list[2]?.text, "Unlock failed (Can't connect to the intercom: timeout)");
 });
 
 test('event log: a missing, broken or odd file means no events, never an error', () => {
@@ -108,7 +105,7 @@ test('shown: each ring says what followed it (viewed, opened, or not opened by H
     { t: t0 + 2_000_000, kind: 'ring', text: 'Ring' },
     { t: t0 + 2_000_000 + 130_000, kind: 'open', text: 'too late to count' },
   ]);
-  assert.strictEqual(shown[0].t, t0 + 2_000_000 + 130_000, 'newest first');
+  assert.strictEqual(shown[0]?.t, t0 + 2_000_000 + 130_000, 'newest first');
   const rings = shown.filter((e) => e.kind === 'ring').reverse();
   assert.deepStrictEqual(rings.map((r) => r.note), [
     'viewed, opened 28 s later',
@@ -120,9 +117,9 @@ test('shown: each ring says what followed it (viewed, opened, or not opened by H
   assert.ok(shown.filter((e) => e.kind !== 'ring').every((e) => e.note === undefined));
 });
 
-function platform(extra = {}) {
+function platform(extra: Record<string, unknown> = {}) {
   const api = fakeApi();
-  const p = new ComelitIntercomPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Comelit Intercom', host: '10.0.0.1', token: 't', ...extra }, api);
+  const p = testPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Comelit Intercom', host: '10.0.0.1', token: 't', ...extra }, api);
   return { p, api };
 }
 
@@ -136,13 +133,13 @@ test('recorded: start, rings, mode switches, Doctor Mode opens', async () => {
   p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
   await new Promise((r) => setTimeout(r, 150));
   p.doctorSwitch.service.getCharacteristic('on').set(false);
-  const kinds = p.events.list().map((e) => [e.kind, e.text.replace(/\(until [^)]*\)/, '(until …)')]);
-  assert.deepStrictEqual(kinds[0][0], 'start');
-  assert.match(kinds[0][1], /Homebridge started the plugin \(plugin \d/);
+  const kinds = p.events.list().map((e) => [e.kind, e.text.replace(/\(until [^)]*\)/, '(until …)')] as const);
+  assert.deepStrictEqual(kinds[0]?.[0], 'start');
+  assert.match(kinds[0]?.[1] ?? '', /Homebridge started the plugin \(plugin \d/);
   assert.deepStrictEqual(kinds.slice(1).map((k) => k[0]), ['mode', 'ring', 'open', 'mode'], JSON.stringify(kinds));
-  assert.match(kinds[1][1], /^Doctor Mode on \(until …\)$/);
-  assert.strictEqual(kinds[3][1], "Door 'Entrance lock' opened by Doctor Mode");
-  assert.strictEqual(kinds[4][1], 'Doctor Mode off: turned off');
+  assert.match(kinds[1]?.[1] ?? '', /^Doctor Mode on \(until …\)$/);
+  assert.strictEqual(kinds[3]?.[1], "Door 'Entrance lock' opened by Doctor Mode");
+  assert.strictEqual(kinds[4]?.[1], 'Doctor Mode off: turned off');
   p.doctorSwitch.dispose();
 });
 
@@ -151,6 +148,7 @@ test('recorded: unlocks from HomeKit, refused ones, and failures', async () => {
   p.unreachable = () => true; // not connected: the log says so, but no "refused" event (the open itself is noted)
   p.discoverAccessories({ doors: [{ index: 0, name: 'Entrance lock', aptAddress: 'SB100001', outputIndex: 1, isActuator: false }], cameras: [] });
   const lock = [...p.lockAccessories.values()][0];
+  assert.ok(lock);
   lock.checkReachable = () => undefined;
   const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
   assert.throws(() => target.set(0), 'not connected and no ring: refused');
@@ -178,7 +176,7 @@ test('recorded: the plugin keeps the file in Homebridge storage, where the setti
   const dir = tmpDir();
   const api = fakeApi();
   api.user = { storagePath: () => dir };
-  const p = new ComelitIntercomPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Comelit Intercom' }, api);
+  const p = testPlatform(quietLog(), { platform: 'ComelitIntercom', name: 'Comelit Intercom' }, api);
   p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
   await p.events.flush();
   assert.deepStrictEqual(readEvents(path.join(dir, EVENTS_FILE)).map((e) => e.kind), ['start', 'ring']);
@@ -191,9 +189,12 @@ test('settings page server: /events answers with the history, newest first, ring
   const { fork } = mod_child_process;
   const child = fork(path.join(import.meta.dirname, '..', 'dist', 'homebridge-ui', 'server.js'), [], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], env: { ...process.env, HOMEBRIDGE_STORAGE_PATH: dir } });
   try {
-    await new Promise((r) => child.on('message', (m) => m.action === 'ready' && r()));
-    const reply = await new Promise((resolve) => {
-      child.on('message', (m) => m.action === 'response' && m.payload.requestId === 1 && resolve(m.payload));
+    await new Promise<void>((r) => child.on('message', (m) => uiMessage(m).action === 'ready' && r()));
+    const reply = await new Promise<UiReply<{ events: Array<{ kind: string; note?: string }> }>>((resolve) => {
+      child.on('message', (raw) => {
+        const m = uiMessage(raw);
+        if (m.action === 'response' && m.payload.requestId === 1) resolve(m.payload as UiReply<{ events: Array<{ kind: string; note?: string }> }>);
+      });
       child.send({ action: 'request', requestId: 1, path: '/events', body: {} });
     });
     assert.strictEqual(reply.success, true);
@@ -234,10 +235,10 @@ test('each intercom has its own events file (two child bridges share the storage
   assert.strictEqual(eventsFileFor('../../etc'), 'comelit-doorbell-events-etc.json', 'no path in the name');
   assert.strictEqual(eventsFileFor('!!!'), EVENTS_FILE);
   const dir = tmpDir();
-  const make = (name) => {
+  const make = (name: string) => {
     const api = fakeApi();
     api.user = { storagePath: () => dir };
-    return new ComelitIntercomPlatform(quietLog(), { platform: 'ComelitIntercom', name }, api);
+    return testPlatform(quietLog(), { platform: 'ComelitIntercom', name }, api);
   };
   const a = make('Comelit Intercom');
   const b = make('Back Gate');
@@ -254,7 +255,7 @@ test('an actuator shown as a switch or light is its own event, not a door open a
     { t: t0, kind: 'ring', text: 'Ring' },
     { t: t0 + 10_000, kind: 'actuator', text: "Actuator 'Stair light' turned on from HomeKit" },
   ]);
-  assert.strictEqual(shown.find((e) => e.kind === 'ring').note, 'not opened by Homebridge');
+  assert.strictEqual(shown.find((e) => e.kind === 'ring')?.note, 'not opened by Homebridge');
   const dir = tmpDir();
   fs.writeFileSync(path.join(dir, 'x.json'), JSON.stringify([{ t: 1, kind: 'actuator', text: 'a' }]));
   assert.strictEqual(readEvents(path.join(dir, 'x.json')).length, 1, 'a known kind');

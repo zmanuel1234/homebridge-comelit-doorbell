@@ -2,37 +2,52 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { authenticate, AuthenticationError } from '../dist/auth.js';
-import { getDeviceConfig, parseConfig } from '../dist/configReader.js';
-import { ProtocolError } from '../dist/client.js';
-import { registerPush, sendPushKeepalive } from '../dist/push.js';
-import { ChannelType, CHANNEL_TYPE_PUSH } from '../dist/channels.js';
+import { authenticate, AuthenticationError } from '../src/auth.js';
+import { getDeviceConfig, parseConfig } from '../src/configReader.js';
+import { ProtocolError } from '../src/client.js';
+import { registerPush, sendPushKeepalive } from '../src/push.js';
+import { ChannelType, CHANNEL_TYPE_PUSH } from '../src/channels.js';
+import type { IconaBridgeClient } from '../src/client.js';
+import type { DeviceConfig, IntercomEvent } from '../src/models.js';
+import { fake, internals } from './helpers.js';
+
+type Json = Record<string, unknown>;
+
+/** What the fake client recorded, and the push callback the code under test gave it. */
+interface JsonClient {
+  opened: Array<{ name: string; type: number }>;
+  sent: Array<{ channel: string; msg: Json }>;
+  removed: string[];
+}
+
+/** The push callback the code under test gave the client (kept on it, as the real client does). */
+const pushCallbackOf = (client: object) => internals<{ pushCallback?: (msg: Json) => void }>(client).pushCallback;
 
 /** A client that records the channels opened and the JSON sent, and answers with `reply`. */
-function jsonClient(reply = { 'response-code': 200 }) {
-  const opened = [];
-  const sent = [];
-  const channels = new Map();
-  const client = {
+function jsonClient(reply: Json | ((msg: Json) => Json) = { 'response-code': 200 }): JsonClient & IconaBridgeClient {
+  const opened: JsonClient['opened'] = [];
+  const sent: JsonClient['sent'] = [];
+  const channels = new Map<string, unknown>();
+  const client: JsonClient & Json = {
     opened,
     sent,
     removed: [],
     pushCallback: undefined,
-    async openChannel(name, type) {
+    async openChannel(name: string, type: number) {
       opened.push({ name, type });
       const ch = { name, type, isOpen: true };
       channels.set(name, ch);
       return ch;
     },
-    getChannel: (name) => channels.get(name),
-    removeChannel(name) { client.removed.push(name); channels.delete(name); },
-    async sendJson(channel, msg) {
+    getChannel: (name: string) => channels.get(name),
+    removeChannel(name: string) { client.removed.push(name); channels.delete(name); },
+    async sendJson(channel: { name: string }, msg: Json) {
       sent.push({ channel: channel.name, msg });
       return typeof reply === 'function' ? reply(msg) : reply;
     },
-    setPushCallback(cb) { client.pushCallback = cb; },
+    setPushCallback(cb: (msg: Json) => void) { client.pushCallback = cb; },
   };
-  return client;
+  return fake<JsonClient & IconaBridgeClient>(client);
 }
 
 // ─── Login ─────────────────────────────────────────────────────────────────
@@ -49,18 +64,18 @@ test('login: sends the token on the UAUT channel and accepts response code 200',
 
 test('login: any other response code is an AuthenticationError with the code and the reason', async () => {
   const client = jsonClient({ 'response-code': 403, 'response-string': 'Access denied' });
-  await assert.rejects(authenticate(client, 'wrong'), (e) => e instanceof AuthenticationError && e.message === 'Authentication failed: 403 Access denied');
+  await assert.rejects(authenticate(client, 'wrong'), (e: unknown) => e instanceof AuthenticationError && e.message === 'Authentication failed: 403 Access denied');
 });
 
 test('login: a refusal without a reason says "Unknown error"; no response code at all is refused too', async () => {
   await assert.rejects(authenticate(jsonClient({ 'response-code': 500 }), 't'), /Authentication failed: 500 Unknown error/);
-  await assert.rejects(authenticate(jsonClient({}), 't'), (e) => e instanceof AuthenticationError && /undefined Unknown error/.test(e.message));
+  await assert.rejects(authenticate(jsonClient({}), 't'), (e: unknown) => e instanceof AuthenticationError && /undefined Unknown error/.test(e.message));
 });
 
 test('login: a failure to open the channel is passed on, not mistaken for a wrong token', async () => {
   const client = jsonClient();
   client.openChannel = async () => { throw new Error('connection closed'); };
-  await assert.rejects(authenticate(client, 't'), (e) => !(e instanceof AuthenticationError) && e.message === 'connection closed');
+  await assert.rejects(authenticate(client, 't'), (e: unknown) => !(e instanceof AuthenticationError) && e instanceof Error && e.message === 'connection closed');
 });
 
 // ─── The intercom's configuration ──────────────────────────────────────────
@@ -105,7 +120,7 @@ test('configuration: apartment, caller, doors (then actuators, numbered on), and
 });
 
 test('configuration: a refusal is a ProtocolError with the code', async () => {
-  await assert.rejects(getDeviceConfig(jsonClient({ 'response-code': 401 })), (e) => e instanceof ProtocolError && e.message === 'Config request returned code 401');
+  await assert.rejects(getDeviceConfig(jsonClient({ 'response-code': 401 })), (e: unknown) => e instanceof ProtocolError && e.message === 'Config request returned code 401');
 });
 
 test('configuration: missing or malformed parts give empty values instead of throwing', () => {
@@ -124,7 +139,7 @@ test('configuration: missing or malformed parts give empty values instead of thr
 
 // ─── Keepalive and push registration ───────────────────────────────────────
 
-const deviceConfig = { aptAddress: 'SB000002', aptSubaddress: 3, doors: [], cameras: [] };
+const deviceConfig = fake<DeviceConfig>({ aptAddress: 'SB000002', aptSubaddress: 3, doors: [], cameras: [] });
 
 test('keepalive by default: a server-info request on the INFO channel, nothing that diverts calls', async () => {
   const client = jsonClient();
@@ -147,15 +162,15 @@ test('registerPush: the push-info registration on the PUSH channel, with our apa
 
 test('push messages: rings and missed calls become events; anything else is ignored', async () => {
   const client = jsonClient();
-  const events = [];
+  const events: IntercomEvent[] = [];
   await registerPush(client, deviceConfig, false, (e) => events.push(e));
   for (const message of ['incoming-call', 'push-incoming-call', 'missed-call', 'push-missed-call', 'server-info', undefined]) {
-    client.pushCallback({ message, 'apt-address': 'SB000002' });
+    pushCallbackOf(client)?.({ message, 'apt-address': 'SB000002' });
   }
   assert.deepStrictEqual(events.map((e) => e.eventType), ['doorbell_ring', 'doorbell_ring', 'missed_call', 'missed_call']);
-  assert.ok(events.every((e) => e.aptAddress === 'SB000002' && typeof e.timestamp === 'number' && e.raw.message));
-  client.pushCallback({ message: 'incoming-call' });
-  assert.strictEqual(events.at(-1).aptAddress, '', 'no address: empty, not undefined');
+  assert.ok(events.every((e) => e.aptAddress === 'SB000002' && typeof e.timestamp === 'number' && e.raw?.message));
+  pushCallbackOf(client)?.({ message: 'incoming-call' });
+  assert.strictEqual(events.at(-1)?.aptAddress, '', 'no address: empty, not undefined');
 });
 
 test('keepalive: reuses the open channel; opens it again if it was closed', async () => {
@@ -169,7 +184,7 @@ test('keepalive: reuses the open channel; opens it again if it was closed', asyn
   await sendPushKeepalive(client, deviceConfig, false);
   assert.deepStrictEqual(client.opened.map((o) => o.name), ['INFO', 'INFO'], 'opened again');
   assert.deepStrictEqual(client.removed, ['INFO'], 'the stale entry is cleared first');
-  assert.strictEqual(client.sent.at(-1).msg.message, 'server-info');
+  assert.strictEqual(client.sent.at(-1)?.msg.message, 'server-info');
 });
 
 test('keepalive: a failed send is passed on to the caller (the platform logs it)', async () => {

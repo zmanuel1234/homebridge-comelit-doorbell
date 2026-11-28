@@ -3,48 +3,49 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { EventEmitter } from 'events';
-import { CallHandler, videoSettings } from '../dist/call.js';
-import { parseFrame } from '../dist/ctp.js';
-import { buildRtp } from '../dist/media.js';
-import { frames, quietLog } from './helpers.js';
+import { CallHandler, videoSettings, type AnswerMode, type MediaTiming } from '../src/call.js';
+import { parseFrame, type CtpFrame } from '../src/ctp.js';
+import { buildRtp } from '../src/media.js';
+import type { IconaBridgeClient } from '../src/client.js';
+import type { Logging } from 'homebridge';
+import { doorOf, fake, frameOf, frames, handlerOf, incoming, internals, quietLog, setLog, type FakeMediaClient, type Handler } from './helpers.js';
 
-function fakeClient() {
-  const c = new EventEmitter();
+function fakeClient(): FakeMediaClient {
+  const c = new EventEmitter() as FakeMediaClient;
   let next = 0x2001;
   c.opened = [];
   c.closed = [];
   c.handlers = new Map();
   c.media = [];
-  c.openChannel = async (name, _type, _extra, _trailing, wire = name) => { const h = next++; c.opened.push([name, wire, h]); return { serverChannelId: h }; };
-  c.closeHandle = async (_name, h) => { c.closed.push(h); };
-  c.binaryHandlerFor = (h) => c.handlers.get(h);
-  c.setBinaryHandler = (h, fn) => (fn ? c.handlers.set(h, fn) : c.handlers.delete(h));
-  c.sendOnHandle = async (h, data) => c.media.push([h, data]);
+  c.openChannel = async (name: string, _type?: unknown, _extra?: unknown, _trailing?: unknown, wire = name) => { const h = next++; c.opened.push([name, wire, h]); return { serverChannelId: h }; };
+  c.closeHandle = async (_name: string, h: number) => { c.closed.push(h); };
+  c.binaryHandlerFor = (h: number) => c.handlers.get(h);
+  c.setBinaryHandler = (h: number, fn?: Handler) => (fn ? c.handlers.set(h, fn) : c.handlers.delete(h));
+  c.sendOnHandle = async (h: number, data: Buffer) => c.media.push([h, data]);
   return c;
 }
 
-function setup(mode, timing) {
-  const sent = [];
-  let call;
-  call = new CallHandler(mode, 'SB0000023', 'SB000002', async (f) => {
+function setup(mode: AnswerMode, timing?: Partial<MediaTiming>) {
+  const sent: Buffer[] = [];
+  const call: CallHandler = new CallHandler(mode, 'SB0000023', 'SB000002', async (f) => {
     sent.push(f);
     // Simulate the intercom: answer the audio request with its own, naming channel 0x3001.
     const fr = parseFrame(f);
-    if (fr.opcode === 0x0011 && fr.body[2] === 0x18) {
-      setImmediate(() => call.onFrame({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xb6, ack: 0xd9, body: Buffer.from('00111802000000000130', 'hex'), opcode: 0x0011 }, ['SB000002']));
+    if (fr?.opcode === 0x0011 && fr.body[2] === 0x18) {
+      setImmediate(() => void call.onFrame(incoming({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xb6, ack: 0xd9, body: Buffer.from('00111802000000000130', 'hex'), opcode: 0x0011 }), ['SB000002']));
     }
-  }, quietLog(), timing);
+  }, quietLog(), timing && fake<MediaTiming>(timing));
   const client = fakeClient();
-  call.attach(client);
+  call.attach(fake<IconaBridgeClient>(client));
   return { call, client, sent };
 }
 
-async function ring(call) {
-  await call.onFrame(parseFrame(frames.invite), ['SB000002']);
-  await call.onFrame(parseFrame(frames.capabilities), ['SB000002']);
+async function ring(call: CallHandler) {
+  await call.onFrame(frameOf(frames.invite), ['SB000002']);
+  await call.onFrame(frameOf(frames.capabilities), ['SB000002']);
 }
 
-const ops = (sent) => sent.map((f) => parseFrame(f)).filter((f) => f.body.length).map((f) => f.opcode.toString(16));
+const ops = (sent: Buffer[]) => sent.map((f) => frameOf(f)).filter((f) => f.body.length).map((f) => f.opcode.toString(16));
 
 test('video settings block matches the layout used by the Comelit app', () => {
   // <HIHHHHBB: max payload, bitrate, max 800x480, preferred, 16 fps, 0
@@ -59,23 +60,23 @@ test('answer-on-view: viewing answers the ring and requests audio and video', as
   assert.deepStrictEqual(client.opened.map((o) => o[1]), ['UDPM', 'RTPC', 'RTPC']);
   // echo, capabilities, answer, audio request, voice status 1, audio request again, video request
   assert.deepStrictEqual(ops(sent), ['1', '3', 'c', '11', '70', '11', '11']);
-  const video = parseFrame(sent.at(-1));
+  const video = frameOf(sent.at(-1));
   assert.strictEqual(video.body.subarray(0, 8).toString('hex'), '0011143200000000');
   assert.strictEqual(video.body.readUInt16LE(8), 0x2003);
-  const voice = parseFrame(sent.at(-3));
+  const voice = frameOf(sent.at(-3));
   assert.strictEqual(voice.body.subarray(2, 10).toString('latin1'), 'SB100001');
   // the intercom's video arrives on the handle after the one offered, its audio as PT 8
-  const got = { video: [], audio: [] };
-  session.on('video', (u) => got.video.push(u));
-  session.on('audio', (a) => got.audio.push(a));
-  client.handlers.get(0x2004)(buildRtp({ marker: true, payloadType: 96, sequence: 1, timestamp: 0, ssrc: 2 }, Buffer.from([0x65, 9])));
-  client.handlers.get(0x2002)(buildRtp({ marker: false, payloadType: 8, sequence: 1, timestamp: 0, ssrc: 3 }, Buffer.alloc(160, 0xd5)));
+  const got: { video: Buffer[]; audio: Buffer[] } = { video: [], audio: [] };
+  session.on('video', (u: Buffer) => got.video.push(u));
+  session.on('audio', (a: Buffer) => got.audio.push(a));
+  handlerOf(client, 0x2004)(buildRtp({ marker: true, payloadType: 96, sequence: 1, timestamp: 0, ssrc: 2 }, Buffer.from([0x65, 9])));
+  handlerOf(client, 0x2002)(buildRtp({ marker: false, payloadType: 8, sequence: 1, timestamp: 0, ssrc: 3 }, Buffer.alloc(160, 0xd5)));
   assert.deepStrictEqual(got.video, [Buffer.from([0, 0, 0, 1, 0x65, 9])]);
-  assert.strictEqual(got.audio[0].length, 160);
+  assert.strictEqual(got.audio[0]?.length, 160);
   // talk-back goes to the channel the intercom named (0x3001)
   await session.sendAudio(Buffer.alloc(160));
-  assert.strictEqual(client.media[0][0], 0x3001);
-  assert.strictEqual(client.media[0][1][1], 0x88); // marker + PT 8
+  assert.strictEqual(client.media[0]?.[0], 0x3001);
+  assert.strictEqual(client.media[0]?.[1][1], 0x88); // marker + PT 8
   // closing the view: voice status 0, audio stop, hang up, channels closed
   await session.end('viewer closed');
   assert.deepStrictEqual(ops(sent).slice(-3), ['70', '11', 'e']);
@@ -85,7 +86,7 @@ test('answer-on-view: viewing answers the ring and requests audio and video', as
 test('answer-on-view: unlocking during a ring without viewing answers, opens and hangs up (beta.28)', async () => {
   const { call, sent } = setup('answer-on-view');
   await ring(call);
-  const result = await call.openInCall({ aptAddress: 'SB100001', outputIndex: 1 });
+  const result = await call.openInCall(doorOf({ aptAddress: 'SB100001', outputIndex: 1 }));
   assert.ok(result && result.confirmed);
   // echo, capabilities, answer, open, hang up; no media
   assert.deepStrictEqual(ops(sent), ['1', '3', 'c', '2d', 'e']);
@@ -93,11 +94,11 @@ test('answer-on-view: unlocking during a ring without viewing answers, opens and
 
 test('answer-on-view: unlocking with no call opens the normal way', async () => {
   const { call } = setup('answer-on-view');
-  assert.strictEqual(await call.openInCall({ aptAddress: 'SB100001', outputIndex: 1 }), null);
+  assert.strictEqual(await call.openInCall(doorOf({ aptAddress: 'SB100001', outputIndex: 1 })), null);
 });
 
 test('other modes never start media', async () => {
-  for (const mode of ['off', 'handshake', 'answer-on-open']) {
+  for (const mode of ['off', 'handshake', 'answer-on-open'] as const) {
     const { call } = setup(mode);
     await ring(call);
     assert.strictEqual(await call.startMedia(false), null, mode);
@@ -108,6 +109,7 @@ test('media timing: no media within mediaStartTimeoutSeconds ends the call', asy
   const { call, sent } = setup('answer-on-view', { startTimeoutMs: 100, silenceMs: 100, videoRefreshMs: 60_000 });
   await ring(call);
   const session = await call.startMedia(false);
+  assert.ok(session);
   const reason = await new Promise((r) => session.once('end', r));
   assert.strictEqual(reason, 'no media from the intercom');
   assert.strictEqual(ops(sent).at(-1), 'e'); // hung up
@@ -118,6 +120,7 @@ test('two viewers at once share one answer and one media setup', async () => {
   await ring(call);
   const [a, b] = await Promise.all([call.startMedia(false), call.startMedia(false)]);
   assert.strictEqual(a, b);
+  assert.ok(a);
   assert.strictEqual(ops(sent).filter((o) => o === 'c').length, 1);
   assert.strictEqual(client.opened.length, 3);
   await a.end('test');
@@ -127,7 +130,7 @@ test('a failed media setup leaves nothing behind and keeps the call', async () =
   const { call, client, sent } = setup('answer-on-view');
   await ring(call);
   const open = client.openChannel;
-  client.openChannel = async (name, ...rest) => {
+  client.openChannel = async (name: string, ...rest: unknown[]) => {
     if (name === 'RTPC-video') throw new Error('refused');
     return open(name, ...rest);
   };
@@ -143,50 +146,53 @@ test('a failed media setup leaves nothing behind and keeps the call', async () =
 test('a new ring drops calls that have ended', async () => {
   const { call } = setup('handshake');
   await ring(call);
-  call.activeCall().ended = true;
-  const next = parseFrame(frames.invite);
-  next.conn0 ^= 0x01; // another connection: a new call
+  const ended = call.activeCall();
+  assert.ok(ended);
+  ended.ended = true;
+  const invite = frameOf(frames.invite);
+  const next = { ...invite, conn0: invite.conn0 ^ 0x01 }; // another connection: a new call
   await call.onFrame(next, ['SB000002']);
-  assert.strictEqual(call.calls.size, 1);
-  assert.strictEqual(call.activeCall().conn0, next.conn0);
+  assert.strictEqual(internals<{ calls: Map<unknown, unknown> }>(call).calls.size, 1);
+  assert.strictEqual(call.activeCall()?.conn0, next.conn0);
 });
 
 test('the intercom audio request that arrives before ours is used for talk-back, without waiting (6741W, 2026-11-08)', async () => {
-  const sent = [];
-  let call;
-  call = new CallHandler('answer-on-view', 'SB0000023', 'SB000002', async (f) => {
+  const sent: Buffer[] = [];
+  const call: CallHandler = new CallHandler('answer-on-view', 'SB0000023', 'SB000002', async (f) => {
     sent.push(f);
     // As captured: right after our answer the intercom sends its own audio request, naming
     // the RTPC channel it opened (0xb567 = 46439).
-    if (parseFrame(f).opcode === 0x000c) {
-      setImmediate(() => call.onFrame({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 177, ack: 143, body: Buffer.from('001118020000000067b5', 'hex'), opcode: 0x0011 }, ['SB000002']));
+    if (parseFrame(f)?.opcode === 0x000c) {
+      setImmediate(() => void call.onFrame(incoming({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 177, ack: 143, body: Buffer.from('001118020000000067b5', 'hex'), opcode: 0x0011 }), ['SB000002']));
     }
   }, quietLog());
   const client = fakeClient();
-  call.attach(client);
+  call.attach(fake<IconaBridgeClient>(client));
   await ring(call);
   const t0 = Date.now();
   const session = await call.startMedia(false);
+  assert.ok(session);
   // 1.5 s for the answer (the intercom sends no SETUP_ACK back), but not 3 s more for its audio request
   assert.ok(Date.now() - t0 < 2500, `media started in ${Date.now() - t0} ms`);
   await session.sendAudio(Buffer.alloc(160));
-  assert.strictEqual(client.media[0][0], 0xb567);
+  assert.strictEqual(client.media[0]?.[0], 0xb567);
   await session.end('done');
 });
 
 test('video without a keyframe asks for video again; the SPS is logged with its size', async () => {
   const { call, client, sent } = setup('answer-on-view');
   const log = quietLog();
-  call.log = log;
+  setLog(call, log);
   await ring(call);
   const session = await call.startMedia(false);
-  session.log = log;
+  assert.ok(session);
+  setLog(session, log);
   const before = ops(sent).filter((o) => o === '11').length;
-  client.handlers.get(0x2004)(buildRtp({ marker: true, payloadType: 96, sequence: 1, timestamp: 0, ssrc: 2 }, Buffer.from([0x41, 9])));
+  handlerOf(client, 0x2004)(buildRtp({ marker: true, payloadType: 96, sequence: 1, timestamp: 0, ssrc: 2 }, Buffer.from([0x41, 9])));
   await new Promise((r) => setTimeout(r, 1700));
   assert.strictEqual(ops(sent).filter((o) => o === '11').length, before + 1, 'one extra video request');
   const sps = Buffer.from('6742c00cd90141fb011000000300100000030200f142a480', 'hex');
-  client.handlers.get(0x2004)(buildRtp({ marker: true, payloadType: 96, sequence: 2, timestamp: 0, ssrc: 2 }, sps));
+  handlerOf(client, 0x2004)(buildRtp({ marker: true, payloadType: 96, sequence: 2, timestamp: 0, ssrc: 2 }, sps));
   assert.ok(log.lines.some((l) => /call: video 320x240/.test(l)), log.lines.join('\n'));
   await session.sendAudio(Buffer.alloc(160));
   await session.end('done');
@@ -202,7 +208,7 @@ test('video without a keyframe asks for video again; the SPS is logged with its 
 test('doctor mode: a forced open answers and opens even with answering in handshake mode', async () => {
   const { call, sent } = setup('handshake');
   await ring(call);
-  const door = { name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' };
+  const door = doorOf({ name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' });
   assert.strictEqual(await call.openInCall(door, false), null, 'not without force');
   const result = await call.openInCall(door, true);
   assert.deepStrictEqual(result, { confirmed: true });
@@ -212,37 +218,37 @@ test('doctor mode: a forced open answers and opens even with answering in handsh
 });
 
 test('data from the intercom is acknowledged, including the keepalive probe of an unanswered ring', async () => {
-  const sent = [];
-  const call = new CallHandler('answer-on-view', 'SB0000023', 'SB000002', async (f) => { sent.push(parseFrame(f)); }, quietLog());
+  const sent: CtpFrame[] = [];
+  const call = new CallHandler('answer-on-view', 'SB0000023', 'SB000002', async (f) => { sent.push(frameOf(f)); }, quietLog());
   await ring(call); // INVITE (seq b4) and capabilities (seq b5): answered with our echo and capabilities
   const acks = () => sent.filter((f) => f.flags === 0x00);
   assert.strictEqual(acks().length, 0, 'capabilities are acknowledged by our own capabilities');
-  const ackNow = sent.at(-1).ack;
+  const ackNow = sent.at(-1)?.ack;
   // 20 s later: an empty data frame that doesn't consume a sequence number (seen 2026-11-08 22:07)
-  const probe = { flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xb6, ack: 0xd9, body: Buffer.alloc(0), opcode: -1 };
+  const probe = incoming({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xb6, ack: 0xd9, body: Buffer.alloc(0), opcode: -1 });
   await call.onFrame(probe, ['SB000002']);
   assert.strictEqual(acks().length, 1);
-  assert.strictEqual(acks()[0].ack, ackNow, 'probe acknowledged without advancing');
-  assert.strictEqual(acks()[0].conn0, 0x36 ^ 0x80, 'on our side of the connection');
+  assert.strictEqual(acks()[0]?.ack, ackNow, 'probe acknowledged without advancing');
+  assert.strictEqual(acks()[0]?.conn0, 0x36 ^ 0x80, 'on our side of the connection');
   // it was sent again: acknowledged again
   await call.onFrame(probe, ['SB000002']);
   assert.strictEqual(acks().length, 2);
   // the intercom's media request (data with a body): acknowledged, ack advanced
-  await call.onFrame({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xb6, ack: 0xd9, body: Buffer.from('001118020000000067b5', 'hex'), opcode: 0x0011 }, ['SB000002']);
+  await call.onFrame(incoming({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xb6, ack: 0xd9, body: Buffer.from('001118020000000067b5', 'hex'), opcode: 0x0011 }), ['SB000002']);
   assert.strictEqual(acks().length, 3);
-  assert.strictEqual(acks()[2].ack, 0xb7);
+  assert.strictEqual(acks()[2]?.ack, 0xb7);
   // plain acks from the intercom are not acknowledged back
-  await call.onFrame({ flags: 0x00, conn0: 0x36, conn1: 0x96, seq: 0xb7, ack: 0xd9, body: Buffer.alloc(0), opcode: -1 }, ['SB000002']);
+  await call.onFrame(incoming({ flags: 0x00, conn0: 0x36, conn1: 0x96, seq: 0xb7, ack: 0xd9, body: Buffer.alloc(0), opcode: -1 }), ['SB000002']);
   assert.strictEqual(acks().length, 3);
 });
 
-const release = (call) => call.onFrame({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xc0, ack: 0xd9, body: Buffer.from('000e0000', 'hex'), opcode: 0x000e }, ['SB000002']);
+const release = (call: CallHandler) => call.onFrame(incoming({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xc0, ack: 0xd9, body: Buffer.from('000e0000', 'hex'), opcode: 0x000e }), ['SB000002']);
 
 test('a call the intercom ends while its media is being set up is not kept (beta.26)', async () => {
   const { call, client } = setup('answer-on-view');
   await ring(call);
   const open = client.openChannel;
-  client.openChannel = async (name, ...rest) => {
+  client.openChannel = async (name: string, ...rest: unknown[]) => {
     const r = await open(name, ...rest);
     if (name === 'RTPC-video') await release(call);
     return r;
@@ -256,7 +262,7 @@ test('a call the intercom ends while its media is being set up is not kept (beta
 test('an open without a viewer does not hang up if a live view starts meanwhile (beta.26)', async () => {
   const { call, sent } = setup('answer-on-view');
   await ring(call);
-  const door = { name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' };
+  const door = doorOf({ name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' });
   const opening = call.openInCall(door, true);
   // answering takes 1.5 s, the open waits 4 s for a reply, then 1.5 s before hanging up: view in that pause
   await new Promise((r) => setTimeout(r, 6000));
@@ -271,7 +277,7 @@ test('a live view that fails to start in the pause after an open still lets the 
   const { call, client, sent } = setup('answer-on-view');
   await ring(call);
   client.openChannel = async () => { throw new Error('refused'); };
-  const door = { name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' };
+  const door = doorOf({ name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' });
   const opening = call.openInCall(door, true);
   await new Promise((r) => setTimeout(r, 6000));
   await assert.rejects(call.startMedia(false), /refused/);
@@ -280,22 +286,22 @@ test('a live view that fails to start in the pause after an open still lets the 
 });
 
 // Up to 3 s: without recording, the preview stays 2.3 s after its picture, for a fresh keyframe after the intercom's old one (2.3.3).
-const until = async (cond) => { for (let i = 0; i < 600 && !cond(); i++) await new Promise((r) => setTimeout(r, 5)); };
+const until = async (cond: () => unknown) => { for (let i = 0; i < 600 && !cond(); i++) await new Promise((r) => setTimeout(r, 5)); };
 
 test('ring preview: asks for video during the ring without answering, takes the keyframe, then closes its channels (test build)', async () => {
   const { call, client, sent } = setup('answer-on-view');
-  const units = [];
+  const units: Buffer[] = [];
   call.enablePreview({ hd: false, onVideo: (c, u) => units.push(u) });
   await ring(call);
   await until(() => ops(sent).length >= 3);
   // echo, capabilities, then the video request; no answer (0c), no audio
   assert.deepStrictEqual(ops(sent), ['1', '3', '11']);
-  assert.strictEqual(parseFrame(sent[2]).body.subarray(0, 8).toString('hex'), '0011143200000000');
+  assert.strictEqual(frameOf(sent[2]).body.subarray(0, 8).toString('hex'), '0011143200000000');
   assert.deepStrictEqual(client.opened.map((o) => o[1]), ['UDPM', 'RTPC']);
   assert.strictEqual(call.busy(), true, 'a planned reconnect waits for the preview');
-  client.handlers.get(0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: 1, timestamp: 0, ssrc: 2 }, Buffer.from([0x67, 1])));
-  client.handlers.get(0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: 2, timestamp: 0, ssrc: 2 }, Buffer.concat([Buffer.from([0x65]), Buffer.alloc(2100, 9)])));
-  client.handlers.get(0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: 3, timestamp: 1, ssrc: 2 }, Buffer.from([0x41, 1])));
+  handlerOf(client, 0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: 1, timestamp: 0, ssrc: 2 }, Buffer.from([0x67, 1])));
+  handlerOf(client, 0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: 2, timestamp: 0, ssrc: 2 }, Buffer.concat([Buffer.from([0x65]), Buffer.alloc(2100, 9)])));
+  handlerOf(client, 0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: 3, timestamp: 1, ssrc: 2 }, Buffer.from([0x41, 1])));
   assert.strictEqual(units.length, 3);
   await until(() => client.closed.length === 2);
   assert.deepStrictEqual(client.closed.sort(), [0x2001, 0x2002]);
@@ -337,7 +343,7 @@ test('ring preview off: nothing is asked during the ring', async () => {
 test('an open whose call ends while answering opens the normal way (beta.29)', async () => {
   const { call, sent } = setup('answer-on-view');
   await ring(call);
-  const opening = call.openInCall({ aptAddress: 'SB100001', outputIndex: 1 });
+  const opening = call.openInCall(doorOf({ aptAddress: 'SB100001', outputIndex: 1 }));
   await until(() => ops(sent).includes('c'));
   await release(call);
   assert.strictEqual(await opening, null);
@@ -360,7 +366,7 @@ test('ring preview: an empty (black) first keyframe is skipped, the next real on
   call.enablePreview({ hd: false, onVideo: () => undefined, onEmptyKeyframe: () => empty++ });
   await ring(call);
   await until(() => client.handlers.get(0x2003));
-  const send = (seq, payload) => client.handlers.get(0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: seq, timestamp: seq, ssrc: 2 }, payload));
+  const send = (seq: number, payload: Buffer) => handlerOf(client, 0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: seq, timestamp: seq, ssrc: 2 }, payload));
   send(1, Buffer.from([0x67, 1]));
   send(2, Buffer.concat([Buffer.from([0x65]), Buffer.alloc(1000)])); // black: about 1 KB
   send(3, Buffer.from([0x41, 1]));
@@ -375,18 +381,18 @@ test('ring preview: an empty (black) first keyframe is skipped, the next real on
 
 test('recording: the preview keeps running after the picture while a ring is recorded, and the listener hears the video and the end (2.3.0)', async () => {
   const { call, client, sent } = setup('handshake');
-  const heard = [];
+  const heard: Array<[string, number?]> = [];
   call.setCallListener({ video: (c, u) => heard.push(['video', u.length]), audio: (c, a) => heard.push(['audio', a.length]), ended: () => heard.push(['ended']) });
   call.enablePreview({ hd: false, onVideo: () => undefined, keepRunning: () => true });
   await ring(call);
   await until(() => client.handlers.get(0x2003));
   // Recording: a sound channel too, before the video's, and a sound request without answering.
   assert.deepStrictEqual(client.opened.map((o) => o[0]), ['UDPM', 'RTPC-audio', 'RTPC-video']);
-  await until(() => sent.some((f) => parseFrame(f).body.subarray(0, 4).equals(Buffer.from('00111802', 'hex'))));
+  await until(() => sent.some((f) => frameOf(f).body.subarray(0, 4).equals(Buffer.from('00111802', 'hex'))));
   assert.ok(!ops(sent).includes('c') && !ops(sent).includes('70'), 'not answered, no voice status');
-  client.handlers.get(0x2002)(buildRtp({ marker: false, payloadType: 8, sequence: 1, timestamp: 1, ssrc: 3 }, Buffer.alloc(160, 0xd5)));
+  handlerOf(client, 0x2002)(buildRtp({ marker: false, payloadType: 8, sequence: 1, timestamp: 1, ssrc: 3 }, Buffer.alloc(160, 0xd5)));
   assert.deepStrictEqual(heard, [['audio', 160]], 'the intercom\'s sound during the ring goes to the listener');
-  const send = (seq, payload) => client.handlers.get(0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: seq, timestamp: seq, ssrc: 2 }, payload));
+  const send = (seq: number, payload: Buffer) => handlerOf(client, 0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: seq, timestamp: seq, ssrc: 2 }, payload));
   send(1, Buffer.from([0x67, 1]));
   send(2, Buffer.concat([Buffer.from([0x65]), Buffer.alloc(3000, 7)]));
   send(3, Buffer.from([0x41, 1]));
@@ -404,7 +410,7 @@ test('recording: the preview stops once the intercom stops sending video (2.3.0)
   call.enablePreview({ hd: false, onVideo: () => undefined, keepRunning: () => true });
   await ring(call);
   await until(() => client.handlers.get(0x2003));
-  const send = (seq, payload) => client.handlers.get(0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: seq, timestamp: seq, ssrc: 2 }, payload));
+  const send = (seq: number, payload: Buffer) => handlerOf(client, 0x2003)(buildRtp({ marker: true, payloadType: 96, sequence: seq, timestamp: seq, ssrc: 2 }, payload));
   send(1, Buffer.from([0x67, 1]));
   send(2, Buffer.concat([Buffer.from([0x65]), Buffer.alloc(3000, 7)]));
   send(3, Buffer.from([0x41, 1]));
@@ -418,7 +424,7 @@ test('recording: the preview stops once the intercom stops sending video (2.3.0)
 test('doctor mode / Next Visitor: turned off while the call is being answered, the call is hung up instead of opening (2.3.0)', async () => {
   const { call, sent } = setup('handshake');
   await ring(call);
-  const door = { name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' };
+  const door = doorOf({ name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' });
   let wanted = true;
   const opening = call.openInCall(door, true, () => wanted);
   wanted = false; // the switch goes off while answering
@@ -433,14 +439,15 @@ test('recording: answering stops the preview\'s sound first, and the intercom\'s
   call.enablePreview({ hd: false, onVideo: () => undefined, keepRunning: () => true });
   await ring(call);
   await until(() => client.handlers.get(0x2003));
-  const asked = () => sent.some((f) => parseFrame(f).body.subarray(0, 4).equals(Buffer.from('00111802', 'hex')));
+  const asked = () => sent.some((f) => frameOf(f).body.subarray(0, 4).equals(Buffer.from('00111802', 'hex')));
   for (let i = 0; i < 4 && !asked(); i++) await until(asked); // after the video request's 2 s wait
   assert.ok(asked(), 'the preview asked for sound');
   await new Promise((r) => setTimeout(r, 20)); // the fake intercom replies with its own sound request
   const c = call.activeCall();
+  assert.ok(c);
   assert.strictEqual(c.panelAudioHandle, undefined, 'a reply during the ring is not for the call');
   await call.answer(c);
-  const bodies = sent.map((f) => parseFrame(f).body.toString('hex'));
+  const bodies = sent.map((f) => frameOf(f).body.toString('hex'));
   const stop = bodies.findIndex((b) => b.startsWith('00119802'));
   const answer = bodies.findIndex((b) => b.startsWith('000c'));
   assert.ok(stop >= 0 && stop < answer, `sound stop, then answer: ${bodies.join(' ')}`);
@@ -450,8 +457,9 @@ test('doctor mode / Next Visitor: turned off while a live view is answering, the
   const { call, sent } = setup('answer-on-view');
   await ring(call);
   const c = call.activeCall();
+  assert.ok(c);
   c.mediaStarting = new Promise(() => undefined); // a live view is starting
-  const door = { name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' };
+  const door = doorOf({ name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' });
   assert.strictEqual(await call.openInCall(door, true, () => false), null);
   assert.ok(!ops(sent).includes('e'), 'not hung up');
   assert.ok(!ops(sent).includes('2d'), 'not opened');
@@ -459,32 +467,32 @@ test('doctor mode / Next Visitor: turned off while a live view is answering, the
 
 test('call log (debug): sound packets that never arrived are counted by sequence number, with the longest pause (2.3.0-beta.5)', async () => {
   const { call, client } = setup('answer-on-view');
-  const lines = [];
-  call.log = { ...quietLog(), debug: (m) => lines.push(m) };
+  const lines: string[] = [];
+  setLog(call, fake<Logging>({ ...quietLog(), debug: (m: string) => lines.push(m) }));
   await ring(call);
   const session = await call.startMedia(false);
-  const audio = (seq) => client.handlers.get(0x2002)(buildRtp({ marker: false, payloadType: 8, sequence: seq, timestamp: seq * 160, ssrc: 3 }, Buffer.alloc(160, 0xd5)));
+  assert.ok(session);
+  const audio = (seq: number) => handlerOf(client, 0x2002)(buildRtp({ marker: false, payloadType: 8, sequence: seq, timestamp: seq * 160, ssrc: 3 }, Buffer.alloc(160, 0xd5)));
   audio(1);
   audio(2);
   await new Promise((r) => setTimeout(r, 120));
   audio(10); // 7 never came, after a pause
   await session.end('viewer closed');
   const line = lines.find((l) => l.startsWith('call: sound from the intercom'));
-  assert.match(line, /3 packets, 7 never arrived \(0\.1 s\), longest pause 0\.1 s/);
+  assert.match(line ?? '', /3 packets, 7 never arrived \(0\.1 s\), longest pause 0\.1 s/);
 });
 
 test('a video request that can\'t be sent is in the debug log, and the view goes on (2.6.0)', async () => {
   const log = quietLog();
   let failing = false;
-  let call;
-  call = new CallHandler('answer-on-view', 'SB0000023', 'SB000002', async (f) => {
+  const call: CallHandler = new CallHandler('answer-on-view', 'SB0000023', 'SB000002', async (f) => {
     if (failing) throw new Error('socket closed');
     const fr = parseFrame(f);
-    if (fr.opcode === 0x0011 && fr.body[2] === 0x18) {
-      setImmediate(() => call.onFrame({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xb6, ack: 0xd9, body: Buffer.from('00111802000000000130', 'hex'), opcode: 0x0011 }, ['SB000002']));
+    if (fr?.opcode === 0x0011 && fr.body[2] === 0x18) {
+      setImmediate(() => void call.onFrame(incoming({ flags: 0x40, conn0: 0x36, conn1: 0x96, seq: 0xb6, ack: 0xd9, body: Buffer.from('00111802000000000130', 'hex'), opcode: 0x0011 }), ['SB000002']));
     }
-  }, log, { videoRefreshMs: 20 });
-  call.attach(fakeClient());
+  }, log, fake<MediaTiming>({ videoRefreshMs: 20 }));
+  call.attach(fake<IconaBridgeClient>(fakeClient()));
   await ring(call);
   const session = await call.startMedia(false);
   assert.ok(session);

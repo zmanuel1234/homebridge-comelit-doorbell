@@ -480,13 +480,14 @@ For picture or sound problems, set **Save each call's video and audio to**, test
 
 ## Development
 
-The plugin is written in TypeScript (`src/`) and its tests in JavaScript (`test/`, run against
-the build). It's published as compiled JavaScript (`dist/`), which npm builds on `npm ci`,
-`npm pack` and `npm publish`.
+The plugin and its tests (`test/*.test.ts`) are written in TypeScript. The tests run against the
+sources, except the few that start the settings page's server, which load the build (`dist/`).
+The plugin is published as compiled JavaScript (`dist/`), which npm builds on `npm ci`, `npm pack`
+and `npm publish`.
 
 ```
 npm ci          # installs and builds
-npm test        # runs the tests against the build (dist/), using frames captured from a real intercom
+npm test        # runs the tests, using frames captured from a real intercom (npm run build first after changing src/)
 npm run check   # type checking
 npm run lint    # oxlint
 npm run build   # build only

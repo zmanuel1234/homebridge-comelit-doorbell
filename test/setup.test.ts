@@ -5,10 +5,14 @@ import assert from 'node:assert';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseDiscoveryReply, discoverIntercoms, testConnection, redact } from '../dist/setup.js';
+import { parseDiscoveryReply, discoverIntercoms, testConnection, redact } from '../src/setup.js';
 import { FakeIntercom } from './fake-intercom.js';
-import * as mod_setup from '../dist/setup.js';
+import * as mod_setup from '../src/setup.js';
 import mod_child_process from 'node:child_process';
+import type { ComelitPlatformConfig } from '../src/config.js';
+import { fake as cast, uiMessage, type PluginSchema, type UiReply } from './helpers.js';
+
+type IntercomOptions = ConstructorParameters<typeof FakeIntercom>[0];
 
 /**
  * An answer to the INFO search, laid out like the author's MSVU (firmware 2.1.0) sends it; the MAC
@@ -32,21 +36,21 @@ test('discovery: reads the address, firmware and model from a device answer', ()
   assert.strictEqual(parseDiscoveryReply(Buffer.from('hello world, not comelit'), '10.0.0.1'), null);
   assert.strictEqual(parseDiscoveryReply(Buffer.from('info'), '10.0.0.1'), null, 'too short');
   // Text after the model doesn't become the model; no ViP_ marker: no model rather than a guess.
-  assert.strictEqual(parseDiscoveryReply(Buffer.concat([msvuReply(), Buffer.alloc(8), Buffer.from('XYZW')]), 'h').model, 'MSVU');
-  assert.strictEqual(parseDiscoveryReply(Buffer.from('infoSB100001\0\0ABCDEF 2.1.0'), 'h').model, '');
+  assert.strictEqual(parseDiscoveryReply(Buffer.concat([msvuReply(), Buffer.alloc(8), Buffer.from('XYZW')]), 'h')?.model, 'MSVU');
+  assert.strictEqual(parseDiscoveryReply(Buffer.from('infoSB100001\0\0ABCDEF 2.1.0'), 'h')?.model, '');
   // A shorter answer without firmware or model still names the device.
   assert.deepStrictEqual(parseDiscoveryReply(Buffer.from('infoSB000002\0\0'), '10.0.0.2'), { host: '10.0.0.2', address: 'SB000002', firmware: '', model: '' });
 });
 
 test('discovery: sends INFO and collects each device once', async () => {
   const device = dgram.createSocket('udp4');
-  const asked = [];
+  const asked: string[] = [];
   device.on('message', (msg, rinfo) => {
     asked.push(msg.toString());
     device.send(msvuReply(), rinfo.port, rinfo.address);
     device.send(msvuReply(), rinfo.port, rinfo.address); // answered twice: listed once
   });
-  await new Promise((r) => device.bind(0, '127.0.0.1', r));
+  await new Promise<void>((r) => device.bind(0, '127.0.0.1', r));
   try {
     const found = await discoverIntercoms(1800, '127.0.0.1', device.address().port);
     assert.deepStrictEqual(asked, ['INFO', 'INFO', 'INFO', 'INFO'], 'sent 4 times, so one lost message does not matter');
@@ -65,7 +69,7 @@ test('discovery: found when only a later search gets through, and asks a known a
     seen++;
     if (seen >= 3) device.send(msvuReply(), rinfo.port, rinfo.address); // the first two were "lost"
   });
-  await new Promise((r) => device.bind(0, '127.0.0.1', r));
+  await new Promise<void>((r) => device.bind(0, '127.0.0.1', r));
   try {
     // the broadcast target goes nowhere; only the address from the settings reaches the device
     const found = await discoverIntercoms(1800, '127.0.0.2', device.address().port, ['127.0.0.1']);
@@ -88,7 +92,7 @@ test('discovery: nobody answers → an empty list, after the wait', async () => 
   assert.ok(Date.now() - t >= 140);
 });
 
-async function withFake(opts, fn) {
+async function withFake<T>(opts: IntercomOptions, fn: (fake: FakeIntercom) => Promise<T>): Promise<T> {
   const fake = await new FakeIntercom(opts).start();
   try {
     return await fn(fake);
@@ -97,7 +101,7 @@ async function withFake(opts, fn) {
   }
 }
 
-const base = (port, extra = {}) => ({ platform: 'ComelitIntercom', host: '127.0.0.1', port, token: 'a'.repeat(32), subaddress: 3, ...extra });
+const base = (port: number, extra: Record<string, unknown> = {}) => cast<ComelitPlatformConfig>({ platform: 'ComelitIntercom', host: '127.0.0.1', port, token: 'a'.repeat(32), subaddress: 3, ...extra });
 
 test('test connection: every step passes on a working setup, and lists the doors', () =>
   withFake({}, async (fake) => {
@@ -106,7 +110,7 @@ test('test connection: every step passes on a working setup, and lists the doors
       r.steps.map((s) => [s.name, s.ok]),
       [['Settings', true], ['Reach the intercom', true], ['Token', true], ['Intercom', true], ['Configuration', true], ['User row (sub-address)', true]],
     );
-    assert.match(r.steps[4].detail, /1 door \(Entrance lock\), 1 entrance panel/);
+    assert.match(r.steps[4]?.detail ?? '', /1 door \(Entrance lock\), 1 entrance panel/);
     assert.deepStrictEqual(r.doors, [{ name: 'Entrance lock', kind: 'door' }]);
     assert.strictEqual(r.subaddress, 3);
     // read-only: only login, server-info and get-configuration were asked
@@ -117,8 +121,8 @@ test('test connection: the wrong user row is pointed out, with the right one', (
   withFake({}, async (fake) => {
     const r = await testConnection(base(fake.port, { subaddress: 5 }), { skipFfmpeg: true });
     const row = r.steps.find((s) => s.name === 'User row (sub-address)');
-    assert.strictEqual(row.ok, false);
-    assert.match(row.detail, /belongs to user row 3, but the settings say 5/);
+    assert.strictEqual(row?.ok, false);
+    assert.match(row?.detail ?? '', /belongs to user row 3, but the settings say 5/);
     assert.strictEqual(r.subaddress, 3);
   }));
 
@@ -127,8 +131,8 @@ test('test connection: a bad setting is reported once, and an empty actuator row
     const blank = await testConnection(base(fake.port, { actuators: [{ type: 'switch' }] }));
     assert.deepStrictEqual(blank.steps[0], { name: 'Settings', ok: true, detail: 'No problems found.' });
     const bad = await testConnection(base(fake.port, { actuators: [{ name: 'Gate', type: 'dimmer' }] }));
-    assert.strictEqual(bad.steps[0].ok, false);
-    assert.strictEqual(bad.steps[0].detail.match(/is not valid/g).length, 1, bad.steps[0].detail);
+    assert.strictEqual(bad.steps[0]?.ok, false);
+    assert.strictEqual(bad.steps[0]?.detail.match(/is not valid/g)?.length, 1, bad.steps[0]?.detail);
   }));
 
 test('test connection: an empty user row is fine (the plugin takes it from the intercom)', () =>
@@ -136,8 +140,8 @@ test('test connection: an empty user row is fine (the plugin takes it from the i
     for (const subaddress of [undefined, '']) {
       const r = await testConnection(base(fake.port, { subaddress }));
       const row = r.steps.find((s) => s.name === 'User row (sub-address)');
-      assert.strictEqual(row.ok, true);
-      assert.match(row.detail, /3, from the intercom/);
+      assert.strictEqual(row?.ok, true);
+      assert.match(row?.detail ?? '', /3, from the intercom/);
     }
   }));
 
@@ -145,9 +149,9 @@ test('test connection: a refused token stops there', () =>
   withFake({ answers: (msg) => (msg.message === 'access' ? { 'response-code': 401, 'response-string': 'Unauthorized' } : undefined) }, async (fake) => {
     const r = await testConnection(base(fake.port));
     const last = r.steps[r.steps.length - 1];
-    assert.strictEqual(last.name, 'Token');
-    assert.strictEqual(last.ok, false);
-    assert.match(last.detail, /refused the token .*401/);
+    assert.strictEqual(last?.name, 'Token');
+    assert.strictEqual(last?.ok, false);
+    assert.match(last?.detail ?? '', /refused the token .*401/);
     assert.ok(!fake.requests.some((q) => q.msg.message === 'get-configuration'));
   }));
 
@@ -155,13 +159,13 @@ test('test connection: an unreachable intercom and missing settings are explaine
   const closed = await withFake({}, async (fake) => fake.port); // a port nobody listens on any more
   const r = await testConnection(base(closed));
   assert.deepStrictEqual(r.steps.map((s) => [s.name, s.ok]), [['Settings', true], ['Reach the intercom', false]]);
-  assert.match(r.steps[1].detail, /Can't connect to 127\.0\.0\.1/);
+  assert.match(r.steps[1]?.detail ?? '', /Can't connect to 127\.0\.0\.1/);
 
   const none = await testConnection({ platform: 'ComelitIntercom' });
   assert.deepStrictEqual(none.steps.map((s) => [s.name, s.ok]), [['Settings', false]]);
-  assert.match(none.steps[0].detail, /IP address/);
+  assert.match(none.steps[0]?.detail ?? '', /IP address/);
   const noToken = await testConnection({ platform: 'ComelitIntercom', host: '10.0.0.1' });
-  assert.match(noToken.steps[0].detail, /token/);
+  assert.match(noToken.steps[0]?.detail ?? '', /token/);
 });
 
 test('test connection: a configuration without doors or entrance panel is flagged', () =>
@@ -169,8 +173,8 @@ test('test connection: a configuration without doors or entrance panel is flagge
     { answers: (msg) => (msg.message === 'get-configuration' ? { 'response-code': 200, vip: { 'apt-address': 'SB000002', 'apt-subaddress': 3, 'user-parameters': {} } } : undefined) },
     async (fake) => {
       const r = await testConnection(base(fake.port));
-      assert.strictEqual(r.steps.find((s) => s.name === 'Configuration').ok, false);
-      assert.strictEqual(r.steps.find((s) => s.name === 'Entrance panel').ok, false);
+      assert.strictEqual(r.steps.find((s) => s.name === 'Configuration')?.ok, false);
+      assert.strictEqual(r.steps.find((s) => s.name === 'Entrance panel')?.ok, false);
     },
   ));
 
@@ -180,8 +184,8 @@ test('test connection: ffmpeg is checked only with the camera on', () =>
     assert.ok(!off.steps.some((s) => s.name.startsWith('ffmpeg')));
     const missing = await testConnection(base(fake.port, { camera: true, ffmpegPath: '/nonexistent/ffmpeg' }));
     const step = missing.steps.find((s) => s.name.startsWith('ffmpeg'));
-    assert.strictEqual(step.ok, false);
-    assert.match(step.detail, /Can't run \/nonexistent\/ffmpeg/);
+    assert.strictEqual(step?.ok, false);
+    assert.match(step?.detail ?? '', /Can't run \/nonexistent\/ffmpeg/);
   }));
 
 test('diagnostics: no token, passwords, serial or MAC addresses', () =>
@@ -212,7 +216,7 @@ test('diagnostics: no token, passwords, serial or MAC addresses', () =>
       for (const secret of [token, 'SERIAL123', '00:11:22:33:44:55', 'rtsp://admin', 'DEVICE-UUID', '"pw"']) {
         assert.ok(!r.diagnostics.includes(secret), `${secret} is not in the diagnostics`);
       }
-      const d = JSON.parse(r.diagnostics);
+      const d = JSON.parse(r.diagnostics) as { plugin: string; settings: { token: string }; serverInfo: { model: string }; configuration: Record<string, unknown>; steps: unknown };
       assert.strictEqual(d.plugin, '9.9.9');
       assert.strictEqual(d.settings.token, '<set>');
       assert.strictEqual(d.serverInfo.model, 'MSVU');
@@ -247,10 +251,10 @@ test('redact: keeps the structure, removes only secret fields', () => {
 
 test('setup assistant: the UI files are published, and the settings use them', () => {
   const root = path.join(import.meta.dirname, '..');
-  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as { files: string[]; dependencies: Record<string, string> };
   assert.ok(pkg.files.includes('dist'), 'the settings page is built into dist/homebridge-ui');
   assert.ok(pkg.dependencies['@homebridge/plugin-ui-utils']);
-  const schema = JSON.parse(fs.readFileSync(path.join(root, 'config.schema.json'), 'utf8'));
+  const schema = JSON.parse(fs.readFileSync(path.join(root, 'config.schema.json'), 'utf8')) as PluginSchema;
   assert.strictEqual(schema.customUi, true);
   assert.strictEqual(schema.customUiPath, './dist/homebridge-ui');
   // Homebridge shows the normal settings under a custom page only for a single settings block.
@@ -280,12 +284,17 @@ test('setup assistant server: answers the settings page over IPC, as Homebridge 
   withFake({}, async (fake) => {
     const { fork } = mod_child_process;
     const child = fork(path.join(import.meta.dirname, '..', 'dist', 'homebridge-ui', 'server.js'), [], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-    const replies = new Map();
-    let ready;
-    const isReady = new Promise((r) => (ready = r));
-    child.on('message', (m) => (m.action === 'ready' ? ready() : m.action === 'response' && replies.get(m.payload.requestId)?.(m.payload)));
-    const ask = (requestId, p, body) =>
-      new Promise((resolve) => {
+    type Steps = { steps: Array<{ name: string; ok: boolean }> };
+    const replies = new Map<number | undefined, (reply: UiReply<Steps>) => void>();
+    const signals: { ready?: () => void } = {};
+    const isReady = new Promise<void>((r) => (signals.ready = r));
+    child.on('message', (raw) => {
+      const m = uiMessage(raw);
+      if (m.action === 'ready') signals.ready?.();
+      else if (m.action === 'response') replies.get(m.payload.requestId)?.(m.payload as UiReply<Steps>);
+    });
+    const ask = (requestId: number, p: string, body: unknown) =>
+      new Promise<UiReply<Steps>>((resolve) => {
         replies.set(requestId, resolve);
         child.send({ action: 'request', requestId, path: p, body });
       });
