@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.9.1 - 2026-11-29
+
+No change to how the plugin works.
+
+- homebridge-lib 8.1.5.
+- Development only: the tests are TypeScript and run against the sources; the local test Homebridge no longer keeps the Homebridge UI's login file; three leftovers of Homebridge's plugin template are gone.
+
 ## 2.9.0 - 2026-11-28
 
 No change to how the intercom works: the same accessories, doorbell, door, camera, Recent events and settings page as 2.8.3.
