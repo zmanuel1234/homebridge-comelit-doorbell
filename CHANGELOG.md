@@ -4,6 +4,7 @@
 
 No change to how the plugin works.
 
+- npm's description of the plugin is worded like the author's other plugins.
 - Development only: the tests are TypeScript and run against the sources; the local test Homebridge no longer keeps the Homebridge UI's login file; three leftovers of Homebridge's plugin template are gone.
 
 ## 2.9.0 - 2026-11-28
