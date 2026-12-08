@@ -194,6 +194,43 @@ function ffmpegVersion(ffmpeg: string): Promise<string> {
   });
 }
 
+/** The encoder or decoder names `ffmpeg -encoders` / `-decoders` lists (e.g. `libx264`). */
+function ffmpegCodecs(ffmpeg: string, kind: 'encoders' | 'decoders'): Promise<Set<string>> {
+  return new Promise((resolve, reject) => {
+    execFile(ffmpeg, ['-hide_banner', `-${kind}`], { timeout: 10_000 }, (e, stdout) => {
+      if (e) {
+        reject(e);
+      } else {
+        // " V....D libx264   libx264 H.264 ...": flags, then the name
+        resolve(new Set(stdout.split('\n').map((l) => /^\s*[A-Z.]{6}\s+(\S+)/.exec(l)?.[1]).filter((n): n is string => Boolean(n))));
+      }
+    });
+  });
+}
+
+/**
+ * What the camera needs of ffmpeg that it doesn't have, each with what it is for: the video
+ * encoder, libfdk_aac for the Home app's sound and recordings, and for talk-back libfdk_aac to
+ * decode the Home app's microphone and pcm_alaw for the intercom.
+ */
+export async function missingFfmpegCodecs(ffmpeg: string, s: { videoCodec: string; talkBack: boolean }): Promise<string[]> {
+  const [encoders, decoders] = await Promise.all([ffmpegCodecs(ffmpeg, 'encoders'), ffmpegCodecs(ffmpeg, 'decoders')]);
+  const missing: string[] = [];
+  if (!encoders.has(s.videoCodec)) {
+    missing.push(`the ${s.videoCodec} encoder (Video encoder setting): no video`);
+  }
+  if (!encoders.has('libfdk_aac')) {
+    missing.push('the libfdk_aac encoder: no sound in the Home app or in recordings');
+  }
+  if (s.talkBack && !decoders.has('libfdk_aac')) {
+    missing.push('the libfdk_aac decoder: no talk-back');
+  }
+  if (s.talkBack && !encoders.has('pcm_alaw')) {
+    missing.push('the pcm_alaw encoder: no talk-back');
+  }
+  return missing;
+}
+
 const silent = { info() {}, warn() {}, error() {}, debug() {}, success() {}, log() {}, prefix: '' };
 
 export interface TestOptions {
@@ -326,7 +363,22 @@ export async function testConnection(config: ComelitPlatformConfig, opts: TestOp
   if (s.camera && !opts.skipFfmpeg) {
     const ffmpeg = resolveFfmpeg(s.ffmpegPath);
     try {
-      steps.push({ name: 'ffmpeg (camera)', ok: true, detail: `${ffmpeg}: ${await ffmpegVersion(ffmpeg)}.` });
+      const version = await ffmpegVersion(ffmpeg);
+      let missing: string[] | undefined;
+      try {
+        missing = await missingFfmpegCodecs(ffmpeg, s);
+      } catch {
+        // It ran for its version: a list it can't give isn't a reason to fail the step.
+      }
+      steps.push(
+        missing?.length
+          ? {
+            name: 'ffmpeg (camera)',
+            ok: false,
+            detail: `${ffmpeg} (${version}) lacks ${missing.join('; ')}. Set the ffmpeg path to one that has ${missing.length === 1 ? 'it' : 'them'}: the ffmpeg-for-homebridge package's, or /usr/local/bin/ffmpeg on the Homebridge Raspberry Pi image.`,
+          }
+          : { name: 'ffmpeg (camera)', ok: true, detail: `${ffmpeg}: ${version}${missing ? ', with what the camera needs' : ''}.` },
+      );
     } catch (e) {
       steps.push({
         name: 'ffmpeg (camera)',
