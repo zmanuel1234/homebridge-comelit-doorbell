@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.9.2 - 2026-12-08
+
+- **Test connection** checks that ffmpeg has what the camera needs, not just that it runs: the video encoder, `libfdk_aac` for the Home app's sound and recordings, and with talk-back on `libfdk_aac` to decode and `pcm_alaw`. A missing one fails the step and says what it's for, so an ffmpeg without them (Debian's or Ubuntu's own, say) shows up while setting up rather than as a silent or failed live view.
+- The lockfile uses @homebridge/plugin-ui-utils 2.3.1 (the requirements in package.json are unchanged).
+- Development only: newer homebridge, oxlint, oxlint-tsgolint, minimatch and setup-node; until a package has a stable version, npm's `latest` follows its newest pre-release (publish.yml, shared with the author's other plugins).
+
 ## 2.9.1 - 2026-11-29
 
 No change to how the plugin works.
