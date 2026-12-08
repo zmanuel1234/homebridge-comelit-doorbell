@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseDiscoveryReply, discoverIntercoms, testConnection, redact } from '../src/setup.js';
 import { FakeIntercom } from './fake-intercom.js';
@@ -186,6 +187,97 @@ test('test connection: ffmpeg is checked only with the camera on', () =>
     const step = missing.steps.find((s) => s.name.startsWith('ffmpeg'));
     assert.strictEqual(step?.ok, false);
     assert.match(step?.detail ?? '', /Can't run \/nonexistent\/ffmpeg/);
+  }));
+
+/**
+ * A stand-in ffmpeg that lists these encoders and decoders, laid out like ffmpeg 8.0's
+ * `-encoders` and `-decoders` (legend and all).
+ */
+function fakeFfmpeg(t: { after: (fn: () => void) => void }, encoders: string[], decoders: string[]): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'comelit-ffmpeg-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const list = (title: string, names: string[]) =>
+    [`${title}:`, ' V..... = Video', ' A..... = Audio', ' ------', ...names.map((n) => ` ${n.startsWith('lib') && n !== 'libfdk_aac' ? 'V' : 'A'}....D ${n.padEnd(20)} ${n} codec`)].join('\n');
+  const file = path.join(dir, 'ffmpeg');
+  fs.writeFileSync(
+    file,
+    [
+      '#!/bin/sh',
+      'case "$2" in',
+      `  -encoders) cat <<'X'\n${list('Encoders', encoders)}\nX\n  ;;`,
+      `  -decoders) cat <<'X'\n${list('Decoders', decoders)}\nX\n  ;;`,
+      "  *) echo 'ffmpeg version 8.0-test Copyright (c) 2000-2025 the FFmpeg developers' ;;",
+      'esac',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  return file;
+}
+
+const ffmpegStep = (r: { steps: { name: string; ok: boolean; detail: string }[] }) => r.steps.find((s) => s.name.startsWith('ffmpeg'));
+
+test('test connection: an ffmpeg with what the camera needs passes', (t) =>
+  withFake({}, async (fake) => {
+    const ffmpeg = fakeFfmpeg(t, ['rawvideo', 'libx264', 'libfdk_aac', 'pcm_alaw'], ['rawvideo', 'h264', 'libfdk_aac']);
+    const step = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: ffmpeg })));
+    assert.strictEqual(step?.ok, true);
+    assert.strictEqual(step?.detail, `${ffmpeg}: 8.0-test, with what the camera needs.`);
+  }));
+
+test("test connection: an ffmpeg without libfdk_aac fails and says what it's for", (t) =>
+  withFake({}, async (fake) => {
+    // Like Debian's or Ubuntu's own ffmpeg
+    const ffmpeg = fakeFfmpeg(t, ['rawvideo', 'libx264', 'aac', 'pcm_alaw'], ['rawvideo', 'h264', 'aac']);
+    const step = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: ffmpeg })));
+    assert.strictEqual(step?.ok, false);
+    assert.strictEqual(
+      step?.detail,
+      `${ffmpeg} (8.0-test) is missing the libfdk_aac encoder (no sound in the Home app, no recordings while they record sound); the libfdk_aac decoder (no talk-back). ` +
+        'Set the ffmpeg path to one that has them: the ffmpeg-for-homebridge package\'s, or /usr/local/bin/ffmpeg on the Homebridge Raspberry Pi image.',
+    );
+  }));
+
+test("test connection: talk-back's codecs are needed only with talk-back on", (t) =>
+  withFake({}, async (fake) => {
+    const ffmpeg = fakeFfmpeg(t, ['rawvideo', 'libx264', 'libfdk_aac'], ['rawvideo', 'h264']);
+    const noTalk = ffmpegStep(await testConnection(base(fake.port, { camera: true, talkBack: false, ffmpegPath: ffmpeg })));
+    assert.strictEqual(noTalk?.ok, true);
+    const talk = ffmpegStep(await testConnection(base(fake.port, { camera: true, talkBack: true, ffmpegPath: ffmpeg })));
+    assert.strictEqual(talk?.ok, false);
+    assert.match(talk?.detail ?? '', /is missing the libfdk_aac decoder \(no talk-back\); the pcm_alaw encoder \(no talk-back\)\. /);
+  }));
+
+test('test connection: libx264 is needed whatever the video encoder, and the one set is needed too', (t) =>
+  withFake({}, async (fake) => {
+    // A hardware encoder but no libx264: the still picture and recordings still use libx264
+    const noX264 = fakeFfmpeg(t, ['rawvideo', 'h264_v4l2m2m', 'libfdk_aac', 'pcm_alaw'], ['rawvideo', 'libfdk_aac']);
+    const hw = ffmpegStep(await testConnection(base(fake.port, { camera: true, videoCodec: 'h264_v4l2m2m', ffmpegPath: noX264 })));
+    assert.strictEqual(hw?.ok, false);
+    assert.match(hw?.detail ?? '', /is missing the libx264 encoder \(no still picture when there is no call, no recordings\)\. Set the ffmpeg path to one that has it:/);
+    const sw = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: noX264 })));
+    assert.match(sw?.detail ?? '', /is missing the libx264 encoder \(no video, no recordings\)\. /);
+
+    const noHw = fakeFfmpeg(t, ['rawvideo', 'libx264', 'libfdk_aac', 'pcm_alaw'], ['rawvideo', 'libfdk_aac']);
+    const set = ffmpegStep(await testConnection(base(fake.port, { camera: true, videoCodec: 'h264_v4l2m2m', ffmpegPath: noHw })));
+    assert.strictEqual(set?.ok, false);
+    assert.match(set?.detail ?? '', /is missing the h264_v4l2m2m encoder of the Video encoder setting \(no video in calls\)\. /);
+  }));
+
+test("test connection: an ffmpeg that runs but whose codec list can't be read still passes, as before", (t) =>
+  withFake({}, async (fake) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'comelit-ffmpeg-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const ffmpeg = path.join(dir, 'ffmpeg');
+    fs.writeFileSync(ffmpeg, '#!/bin/sh\n[ "$2" = -version ] || exit 1\necho "ffmpeg version 8.0-test"\n', { mode: 0o755 });
+    const step = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: ffmpeg })));
+    assert.strictEqual(step?.ok, true);
+    assert.strictEqual(step?.detail, `${ffmpeg}: 8.0-test.`);
+    // Listed in a form this doesn't recognise (no rawvideo found): unknown, not "everything missing"
+    const odd = fakeFfmpeg(t, ['libx264'], ['h264']);
+    const oddStep = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: odd })));
+    assert.strictEqual(oddStep?.ok, true);
+    assert.strictEqual(oddStep?.detail, `${odd}: 8.0-test.`);
   }));
 
 test('diagnostics: no token, passwords, serial or MAC addresses', () =>
