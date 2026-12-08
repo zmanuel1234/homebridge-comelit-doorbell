@@ -219,7 +219,7 @@ const ffmpegStep = (r: { steps: { name: string; ok: boolean; detail: string }[] 
 
 test('test connection: an ffmpeg with what the camera needs passes', (t) =>
   withFake({}, async (fake) => {
-    const ffmpeg = fakeFfmpeg(t, ['libx264', 'libfdk_aac', 'pcm_alaw'], ['h264', 'libfdk_aac']);
+    const ffmpeg = fakeFfmpeg(t, ['rawvideo', 'libx264', 'libfdk_aac', 'pcm_alaw'], ['rawvideo', 'h264', 'libfdk_aac']);
     const step = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: ffmpeg })));
     assert.strictEqual(step?.ok, true);
     assert.strictEqual(step?.detail, `${ffmpeg}: 8.0-test, with what the camera needs.`);
@@ -228,29 +228,43 @@ test('test connection: an ffmpeg with what the camera needs passes', (t) =>
 test("test connection: an ffmpeg without libfdk_aac fails and says what it's for", (t) =>
   withFake({}, async (fake) => {
     // Like Debian's or Ubuntu's own ffmpeg
-    const ffmpeg = fakeFfmpeg(t, ['libx264', 'aac', 'pcm_alaw'], ['h264', 'aac']);
+    const ffmpeg = fakeFfmpeg(t, ['rawvideo', 'libx264', 'aac', 'pcm_alaw'], ['rawvideo', 'h264', 'aac']);
     const step = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: ffmpeg })));
     assert.strictEqual(step?.ok, false);
     assert.strictEqual(
       step?.detail,
-      `${ffmpeg} (8.0-test) lacks the libfdk_aac encoder: no sound in the Home app or in recordings; the libfdk_aac decoder: no talk-back. ` +
+      `${ffmpeg} (8.0-test) is missing the libfdk_aac encoder (no sound in the Home app, no recordings while they record sound); the libfdk_aac decoder (no talk-back). ` +
         'Set the ffmpeg path to one that has them: the ffmpeg-for-homebridge package\'s, or /usr/local/bin/ffmpeg on the Homebridge Raspberry Pi image.',
     );
   }));
 
-test("test connection: talk-back's codecs are only needed with talk-back on; the video encoder is the one set", (t) =>
+test("test connection: talk-back's codecs are needed only with talk-back on", (t) =>
   withFake({}, async (fake) => {
-    const ffmpeg = fakeFfmpeg(t, ['libx264', 'libfdk_aac'], ['h264']);
+    const ffmpeg = fakeFfmpeg(t, ['rawvideo', 'libx264', 'libfdk_aac'], ['rawvideo', 'h264']);
     const noTalk = ffmpegStep(await testConnection(base(fake.port, { camera: true, talkBack: false, ffmpegPath: ffmpeg })));
     assert.strictEqual(noTalk?.ok, true);
-    const hw = ffmpegStep(
-      await testConnection(base(fake.port, { camera: true, talkBack: false, videoCodec: 'h264_v4l2m2m', ffmpegPath: ffmpeg })),
-    );
-    assert.strictEqual(hw?.ok, false);
-    assert.match(hw?.detail ?? '', /lacks the h264_v4l2m2m encoder \(Video encoder setting\): no video\. Set the ffmpeg path to one that has it:/);
+    const talk = ffmpegStep(await testConnection(base(fake.port, { camera: true, talkBack: true, ffmpegPath: ffmpeg })));
+    assert.strictEqual(talk?.ok, false);
+    assert.match(talk?.detail ?? '', /is missing the libfdk_aac decoder \(no talk-back\); the pcm_alaw encoder \(no talk-back\)\. /);
   }));
 
-test('test connection: an ffmpeg that runs but lists no codecs still passes, as before', (t) =>
+test('test connection: libx264 is needed whatever the video encoder, and the one set is needed too', (t) =>
+  withFake({}, async (fake) => {
+    // A hardware encoder but no libx264: the still picture and recordings still use libx264
+    const noX264 = fakeFfmpeg(t, ['rawvideo', 'h264_v4l2m2m', 'libfdk_aac', 'pcm_alaw'], ['rawvideo', 'libfdk_aac']);
+    const hw = ffmpegStep(await testConnection(base(fake.port, { camera: true, videoCodec: 'h264_v4l2m2m', ffmpegPath: noX264 })));
+    assert.strictEqual(hw?.ok, false);
+    assert.match(hw?.detail ?? '', /is missing the libx264 encoder \(no still picture when there is no call, no recordings\)\. Set the ffmpeg path to one that has it:/);
+    const sw = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: noX264 })));
+    assert.match(sw?.detail ?? '', /is missing the libx264 encoder \(no video, no recordings\)\. /);
+
+    const noHw = fakeFfmpeg(t, ['rawvideo', 'libx264', 'libfdk_aac', 'pcm_alaw'], ['rawvideo', 'libfdk_aac']);
+    const set = ffmpegStep(await testConnection(base(fake.port, { camera: true, videoCodec: 'h264_v4l2m2m', ffmpegPath: noHw })));
+    assert.strictEqual(set?.ok, false);
+    assert.match(set?.detail ?? '', /is missing the h264_v4l2m2m encoder of the Video encoder setting \(no video in calls\)\. /);
+  }));
+
+test("test connection: an ffmpeg that runs but whose codec list can't be read still passes, as before", (t) =>
   withFake({}, async (fake) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'comelit-ffmpeg-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -259,6 +273,11 @@ test('test connection: an ffmpeg that runs but lists no codecs still passes, as 
     const step = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: ffmpeg })));
     assert.strictEqual(step?.ok, true);
     assert.strictEqual(step?.detail, `${ffmpeg}: 8.0-test.`);
+    // Listed in a form this doesn't recognise (no rawvideo found): unknown, not "everything missing"
+    const odd = fakeFfmpeg(t, ['libx264'], ['h264']);
+    const oddStep = ffmpegStep(await testConnection(base(fake.port, { camera: true, ffmpegPath: odd })));
+    assert.strictEqual(oddStep?.ok, true);
+    assert.strictEqual(oddStep?.detail, `${odd}: 8.0-test.`);
   }));
 
 test('diagnostics: no token, passwords, serial or MAC addresses', () =>

@@ -209,24 +209,37 @@ function ffmpegCodecs(ffmpeg: string, kind: 'encoders' | 'decoders'): Promise<Se
 }
 
 /**
- * What the camera needs of ffmpeg that it doesn't have, each with what it is for: the video
- * encoder, libfdk_aac for the Home app's sound and recordings, and for talk-back libfdk_aac to
- * decode the Home app's microphone and pcm_alaw for the intercom.
+ * What the camera needs of ffmpeg that it doesn't have, each with what it is for: libx264 (always
+ * used for the still picture when there is no call, and for recordings), the video encoder set
+ * for calls, libfdk_aac for the Home app's sound and recordings with sound, and for talk-back
+ * libfdk_aac to decode the Home app's microphone and pcm_alaw for the intercom. Throws when ffmpeg
+ * can't list its codecs, or lists them in a form this doesn't recognise.
  */
 export async function missingFfmpegCodecs(ffmpeg: string, s: { videoCodec: string; talkBack: boolean }): Promise<string[]> {
   const [encoders, decoders] = await Promise.all([ffmpegCodecs(ffmpeg, 'encoders'), ffmpegCodecs(ffmpeg, 'decoders')]);
+  if (!encoders.has('rawvideo') || !decoders.has('rawvideo')) {
+    // Every ffmpeg build has rawvideo: without it, the list wasn't read right.
+    throw new Error('unrecognised codec list');
+  }
   const missing: string[] = [];
-  if (!encoders.has(s.videoCodec)) {
-    missing.push(`the ${s.videoCodec} encoder (Video encoder setting): no video`);
+  if (!encoders.has('libx264')) {
+    missing.push(
+      s.videoCodec === 'libx264'
+        ? 'the libx264 encoder (no video, no recordings)'
+        : 'the libx264 encoder (no still picture when there is no call, no recordings)',
+    );
+  }
+  if (s.videoCodec !== 'libx264' && !encoders.has(s.videoCodec)) {
+    missing.push(`the ${s.videoCodec} encoder of the Video encoder setting (no video in calls)`);
   }
   if (!encoders.has('libfdk_aac')) {
-    missing.push('the libfdk_aac encoder: no sound in the Home app or in recordings');
+    missing.push('the libfdk_aac encoder (no sound in the Home app, no recordings while they record sound)');
   }
   if (s.talkBack && !decoders.has('libfdk_aac')) {
-    missing.push('the libfdk_aac decoder: no talk-back');
+    missing.push('the libfdk_aac decoder (no talk-back)');
   }
   if (s.talkBack && !encoders.has('pcm_alaw')) {
-    missing.push('the pcm_alaw encoder: no talk-back');
+    missing.push('the pcm_alaw encoder (no talk-back)');
   }
   return missing;
 }
@@ -375,7 +388,7 @@ export async function testConnection(config: ComelitPlatformConfig, opts: TestOp
           ? {
             name: 'ffmpeg (camera)',
             ok: false,
-            detail: `${ffmpeg} (${version}) lacks ${missing.join('; ')}. Set the ffmpeg path to one that has ${missing.length === 1 ? 'it' : 'them'}: the ffmpeg-for-homebridge package's, or /usr/local/bin/ffmpeg on the Homebridge Raspberry Pi image.`,
+            detail: `${ffmpeg} (${version}) is missing ${missing.join('; ')}. Set the ffmpeg path to one that has ${missing.length === 1 ? 'it' : 'them'}: the ffmpeg-for-homebridge package's, or /usr/local/bin/ffmpeg on the Homebridge Raspberry Pi image.`,
           }
           : { name: 'ffmpeg (camera)', ok: true, detail: `${ffmpeg}: ${version}${missing ? ', with what the camera needs' : ''}.` },
       );
