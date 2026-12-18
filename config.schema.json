@@ -112,6 +112,14 @@
         "maximum": 600,
         "description": "Unlock from HomeKit is refused unless a ring happened within this many seconds, or a live view without a ring is showing the entrance (or ended within this many seconds). Automations and Siri can't open a live view, so outside a ring they stay refused. 0 allows unlocking at any time."
       },
+      "duplicateUnlockSeconds": {
+        "title": "Ignore repeated unlocks for (seconds)",
+        "type": "integer",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 60,
+        "description": "An unlock from HomeKit this soon after the door opened (from HomeKit, doctor mode or Next Visitor) only shows Unlocked again: no second open is sent. For several phones answering the same visitor, or a second tap while the live view shows nothing yet. 0: every unlock opens."
+      },
       "doorbellTriggerUrl": {
         "title": "Doorbell camera trigger URL",
         "type": "string",
@@ -397,12 +405,28 @@
         "default": false,
         "description": "Records each ring, from the intercom's first picture until it stops sending video, as a HomeKit Secure Video clip in the Home app. Needs a home hub, iCloud+, and the camera set to Stream & Allow Recording in the Home app. With Record audio on in the Home app, the clip has the door's sound during the call."
       },
+      "reconnectSeconds": {
+        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.liveViewWithoutRing === true || model.liveViewWithoutRing === 'true');" },
+        "title": "Reconnect live views after a ring (seconds)",
+        "type": "integer",
+        "default": 45,
+        "minimum": 0,
+        "maximum": 120,
+        "description": "When the intercom ends a ring's call (about 13 s after the door opens) while live views are open, they stay open on the last picture and the plugin calls the entrance panel again, which takes a new call about 20 s after one ends; every device still watching then gets the live picture back. A live view opened meanwhile joins them. Up to this many seconds after the call ended. 0: the live views end with the call."
+      },
       "recordAfterOpen": {
         "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.recording === true || model.recording === 'true');" },
         "title": "Keep recording after the door opens (experimental)",
         "type": "boolean",
         "default": false,
         "description": "When the door is opened from HomeKit during a ring with no live view open (the lock with Answer the ring set to answer-on-open or answer-on-view, doctor mode, Next Visitor), keeps the call up so the clip goes on until the intercom ends the call (about 13 s after the open), the video stops, or 60 s, and shows who comes in. Off: the call is hung up after the open and the clip ends there. The entrance panel stays busy for those seconds."
+      },
+      "recordReconnect": {
+        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.recording === true || model.recording === 'true') && (model.liveViewWithoutRing === true || model.liveViewWithoutRing === 'true');" },
+        "title": "Record the reconnected live view",
+        "type": "boolean",
+        "default": false,
+        "description": "With Reconnect live views after a ring: the ring's clip goes on with the reconnected live view, until its last viewer closes it, the panel ends that call, or the clip's 3-minute limit. The wait in between shows the last picture. Off: the clip ends when the ring's call ends."
       }
     },
     "required": [
@@ -433,8 +457,10 @@
         "ringPreview",
         "liveViewWithoutRing",
         "liveViewSound",
+        "reconnectSeconds",
         "recording",
-        "recordAfterOpen"
+        "recordAfterOpen",
+        "recordReconnect"
       ]
     },
     {
@@ -442,6 +468,7 @@
       "title": "Door",
       "items": [
         "ringWindowSeconds",
+        "duplicateUnlockSeconds",
         "doctorMode",
         "doctorModeDelaySeconds",
         "doctorModeMinutes",

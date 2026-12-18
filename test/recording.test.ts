@@ -787,3 +787,64 @@ test('recorder: keepRecording\'s stop is called once when that recording ends (2
   assert.strictEqual(stops, 1);
   r.shutdown();
 });
+
+test('recorder: recordReconnect: the clip stays open after its call ends, shows its last picture again, and goes on with the reconnected call (2.11.0)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const { r, motion } = recorder();
+  const ringCall = asCall('ring');
+  const own = asCall('own');
+  r.reconnectHold = (c) => (c === ringCall ? 45_000 : 0);
+  ring(r, ringCall);
+  assert.strictEqual(r.recordsOwnCall(own), false);
+  r.onCallEnded(ringCall);
+  assert.deepStrictEqual(motion, [false, true], 'still recording');
+  t.mock.timers.tick(20_000); // the panel is busy: the last picture again every second keeps the clip going
+  assert.deepStrictEqual(motion, [false, true]);
+  assert.strictEqual(r.adopt(own), true);
+  assert.strictEqual(r.recordsOwnCall(own), true);
+  r.onCallVideo(own, p);
+  t.mock.timers.tick(4_000);
+  assert.deepStrictEqual(motion, [false, true]);
+  r.onCallEnded(own); // the reconnected call ends: so does the clip
+  assert.deepStrictEqual(motion, [false, true, false]);
+  assert.strictEqual(r.recordsOwnCall(own), false);
+  r.shutdown();
+});
+
+test('recorder: recordReconnect: no reconnect in time ends the clip; a new ring meanwhile ends it and records itself; releaseHold ends it (2.11.0)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  {
+    const { r, motion } = recorder();
+    const call = asCall('ring');
+    r.reconnectHold = () => 30_000;
+    ring(r, call);
+    r.onCallEnded(call);
+    t.mock.timers.tick(30_100);
+    assert.deepStrictEqual(motion, [false, true, false], 'ended after the wait');
+    assert.strictEqual(r.adopt(asCall('late')), false);
+    r.shutdown();
+  }
+  {
+    const { r, motion } = recorder();
+    const call = asCall('ring');
+    r.reconnectHold = () => 30_000;
+    ring(r, call);
+    r.onCallEnded(call);
+    t.mock.timers.tick(5_000);
+    ring(r, asCall('second ring'));
+    t.mock.timers.tick(4_000);
+    assert.deepStrictEqual(motion, [false, true, false, true], 'the held clip ended, the new ring records');
+    r.shutdown();
+  }
+  {
+    const { r, motion } = recorder();
+    const call = asCall('ring');
+    r.reconnectHold = () => 30_000;
+    ring(r, call);
+    r.onCallEnded(call);
+    r.releaseHold(call);
+    t.mock.timers.tick(5_000);
+    assert.deepStrictEqual(motion, [false, true, false]);
+    r.shutdown();
+  }
+});

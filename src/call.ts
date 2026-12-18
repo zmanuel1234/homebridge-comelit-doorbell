@@ -157,6 +157,11 @@ export interface CallListener {
    * so the call's media (kept up only for it) can end too.
    */
   keepRecording?: (call: object, stop: () => void) => boolean;
+  /**
+   * Whether `call`, one of our own calls to the panel, is being recorded as the rest of a ring
+   * (setting recordReconnect): its video, sound and end then go to the listener too.
+   */
+  recordsOwnCall?: (call: object) => boolean;
 }
 
 export interface RingPreviewOptions {
@@ -242,19 +247,19 @@ export class CallHandler {
   callVideo(call: object, unit: Buffer, source: VideoSource = 'live view'): void {
     const own = (call as Partial<Call>).outbound === true;
     this.keyframes.video(call, (call as Partial<Call>).born ?? Date.now(), unit, own ? 'own call' : source);
-    if (!own) {
-      this.listener?.video(call, unit); // our own calls to the panel are not rings: not recorded
+    if (!own || this.listener?.recordsOwnCall?.(call)) {
+      this.listener?.video(call, unit); // our own calls to the panel are not rings: not recorded (unless continuing one)
     }
   }
   /** A call's sound (A-law), for the listener. */
   callAudio(call: object, data: Buffer): void {
-    if (!(call as Partial<Call>).outbound) {
+    if (!(call as Partial<Call>).outbound || this.listener?.recordsOwnCall?.(call)) {
       this.listener?.audio?.(call, data);
     }
   }
   private callEnded(call: Call): void {
     this.keyframes.ended(call);
-    if (!call.outbound) {
+    if (!call.outbound || this.listener?.recordsOwnCall?.(call)) {
       this.listener?.ended(call);
     }
   }
@@ -872,6 +877,16 @@ export class MediaSession extends EventEmitter {
   /** True once the session has ended (by us or the intercom). */
   get isEnded(): boolean {
     return this.ended;
+  }
+
+  /** This session's call (for the recorder, which knows calls by object). */
+  get callObject(): object {
+    return this.call;
+  }
+
+  /** The call is a ring (not our own call to the panel, live view without a ring). */
+  get isRing(): boolean {
+    return this.call.outbound !== true;
   }
   private lastMedia = 0;
   /** When the silence watchdog's "no media yet" time starts: the view's start, or the switch to a call with sound. */

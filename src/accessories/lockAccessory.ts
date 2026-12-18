@@ -16,6 +16,8 @@ export class LockAccessory {
   private opening = false;
   /** When the lock shows Locked again after an open; a new open cancels it. */
   private relockTimer?: NodeJS.Timeout;
+  /** When this door last opened (from HomeKit, doctor mode or Next Visitor): see duplicateUnlockMs. */
+  private openedAt = Number.NEGATIVE_INFINITY;
 
   constructor(
     private readonly platform: ComelitIntercomPlatform,
@@ -82,15 +84,30 @@ export class LockAccessory {
     if (this.opening) {
       return; // an open is already on its way
     }
+    const window = this.platform.settings.duplicateUnlockMs;
+    const since = Date.now() - this.openedAt;
+    if (window > 0 && since < window) {
+      // Several devices (or repeated taps) unlocking the same visitor: the door is open already.
+      this.platform.log.info(`Door '${this.door.name}': unlock ignored, it opened ${(since / 1000).toFixed(1)} s ago (Ignore repeated unlocks for ${window / 1000} s)`);
+      this.platform.events.add('open', `Unlock of '${this.door.name}' from HomeKit ignored: it opened ${Math.round(since / 1000)} s before`);
+      this.showOpened(true);
+      return;
+    }
     // Answer HomeKit right away; the door command can take several seconds.
     void this.triggerOpen();
   }
 
-  /** Shows Unlocked for a moment after a door open that didn't come from this lock (doctor mode). */
-  showOpened(): void {
+  /**
+   * Shows Unlocked for a moment after a door open that didn't come from this lock (doctor mode,
+   * Next Visitor), or for an unlock ignored as a repeat (`repeat`: the open came earlier).
+   */
+  showOpened(repeat = false): void {
     const { Characteristic } = this.platform;
     if (this.opening) {
       return; // this lock's own open is showing Unlocked already, and relocks itself
+    }
+    if (!repeat) {
+      this.openedAt = Date.now();
     }
     clearTimeout(this.relockTimer);
     this.lockState = Characteristic.LockCurrentState.UNSECURED;
@@ -98,6 +115,7 @@ export class LockAccessory {
     this.relockTimer = setTimeout(() => {
       this.lockState = Characteristic.LockCurrentState.SECURED;
       this.service.updateCharacteristic(Characteristic.LockCurrentState, Characteristic.LockCurrentState.SECURED);
+      this.service.updateCharacteristic(Characteristic.LockTargetState, Characteristic.LockTargetState.SECURED);
     }, SHOW_UNLOCKED_MS);
   }
 
@@ -117,6 +135,7 @@ export class LockAccessory {
     this.service.updateCharacteristic(Characteristic.LockCurrentState, Characteristic.LockCurrentState.UNSECURED);
     try {
       const result = await this.platform.openDoor(this.door);
+      this.openedAt = Date.now(); // sent and not refused: the door opened (or the actuator was sent)
       if (result.confirmed) {
         this.platform.log.info(`Door '${this.door.name}' opened`);
         this.platform.events.add('open', `Door '${this.door.name}' opened from HomeKit`);

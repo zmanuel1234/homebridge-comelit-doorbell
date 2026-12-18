@@ -51,6 +51,9 @@ export interface ComelitPlatformConfig extends PlatformConfig {
   liveViewSound?: boolean | string;
   recording?: boolean | string;
   recordAfterOpen?: boolean | string;
+  reconnectSeconds?: number | string;
+  recordReconnect?: boolean | string;
+  duplicateUnlockSeconds?: number | string;
   doorVolume?: number | string;
   mediaStartTimeoutSeconds?: number;
   mediaSilenceSeconds?: number;
@@ -138,6 +141,19 @@ export interface Settings {
    * the recording until the intercom ends the call, instead of hanging up after the open.
    */
   recordAfterOpen: boolean;
+  /**
+   * When the intercom ends a ring's call while live views are open: keep them open with the last
+   * picture and call the entrance panel again (it takes a new call about 20 s after one ends),
+   * for up to this long after the call ended (needs live view without a ring). 0: the views end.
+   */
+  reconnectMs: number;
+  /** Record that reconnected view as the rest of the ring's clip (setting recordReconnect). */
+  recordReconnect: boolean;
+  /**
+   * An unlock from HomeKit this soon after the same door opened only shows Unlocked again; no
+   * second open is sent (several devices, or repeated taps). 0: every unlock opens.
+   */
+  duplicateUnlockMs: number;
   /** Gain on the intercom's audio to the Home app, in dB (0: as is). */
   doorVolumeDb: number;
   /** Hang up if no video or audio arrives this long after answering. */
@@ -310,6 +326,9 @@ export function resolveSettings(c: ComelitPlatformConfig): Settings {
     liveViewSound: liveViewSound(),
     recording: bool('recording', false),
     recordAfterOpen: bool('recordAfterOpen', false),
+    reconnectMs: num('reconnectSeconds', 45, (n) => Number.isInteger(n) && n >= 0 && n <= 120) * 1000,
+    recordReconnect: bool('recordReconnect', false),
+    duplicateUnlockMs: num('duplicateUnlockSeconds', 10, (n) => Number.isInteger(n) && n >= 0 && n <= 60) * 1000,
     doorVolumeDb: num('doorVolume', 12, (n) => n >= 0 && n <= 24),
     mediaStartTimeoutMs: pos('mediaStartTimeoutSeconds', 10, 1, 60) * 1000,
     mediaSilenceMs: pos('mediaSilenceSeconds', 5, 1, 60) * 1000,
@@ -358,6 +377,9 @@ export function settingsWarnings(s: Settings): string[] {
   }
   if (s.recordAfterOpen && s.recording && s.camera && s.doctorMode === 'off' && !s.nextVisitorSwitch && (s.answerMode === 'off' || s.answerMode === 'handshake')) {
     w.push("'Keep recording after the door opens' (recordAfterOpen) only applies when the door opens inside a ring: the lock does that with 'Answer the ring' at answer-on-open or answer-on-view, and doctor mode and Next Visitor always do; with neither, it does nothing.");
+  }
+  if (s.recordReconnect && !(s.recording && s.camera && s.liveViewWithoutRing && s.reconnectMs > 0)) {
+    w.push("'Record the reconnected view' (recordReconnect) needs 'Record rings' (recording), the doorbell camera, 'Live view without a ring' (liveViewWithoutRing) and 'Reconnect live views after a ring' (reconnectSeconds) above 0; it does nothing without them.");
   }
   if (s.doctorModeSensor && s.doctorMode !== 'switch') {
     w.push("The Doctor Mode sensor (doctorModeSensor) needs doctorMode 'switch'; it is not added.");
