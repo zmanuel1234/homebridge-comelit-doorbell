@@ -32,6 +32,12 @@ const SOURCE_WAIT_MS = 10_000;
 const MAX_BUFFERED_UNITS = 6_000;
 /** No video for this long ends the ring's recording (the intercom stopped sending). */
 export const SOURCE_SILENCE_MS = 5_000;
+/**
+ * After a door open inside a ring being recorded (setting recordAfterOpen): how long the
+ * recording waits for the call's own video, which starts after the answer ended the ring
+ * preview's (answer, open, media setup and the first packets: about 5-8 s).
+ */
+export const RESUME_SILENCE_MS = 15_000;
 /** An ended ring can still be fetched by a hub request this long after it ends. */
 const LATE_REQUEST_MS = 15_000;
 /** Motion stays on at least this long, so a short ring isn't missed by the hub. */
@@ -180,10 +186,17 @@ export class RingSource {
     }
   }
 
-  private armSilence(): void {
+  private armSilence(ms = SOURCE_SILENCE_MS): void {
     clearTimeout(this.silenceTimer);
-    this.silenceTimer = setTimeout(() => this.end(), SOURCE_SILENCE_MS);
+    this.silenceTimer = setTimeout(() => this.end(), ms);
     this.silenceTimer.unref?.();
+  }
+
+  /** The video pauses for a while (a door open inside the call): wait up to `ms` for more. */
+  expectMore(ms: number): void {
+    if (!this.ended) {
+      this.armSilence(ms);
+    }
   }
 
   push(unit: Buffer): void {
@@ -201,6 +214,9 @@ export class RingSource {
     }
   }
 
+  /** Called once when this recording ends (the call kept up for it after an open can end too). */
+  afterEnd?: () => void;
+
   end(): void {
     if (this.ended) {
       return;
@@ -211,6 +227,7 @@ export class RingSource {
     clearTimeout(this.capTimer);
     clearTimeout(this.silenceTimer);
     this.onEnd(this);
+    this.afterEnd?.();
   }
 
   /** Where the latest keyframe group starts, for a second request that shouldn't replay the ring. */
@@ -679,6 +696,20 @@ export class RingRecorder implements CameraRecordingDelegate {
     if (this.source?.call === call) {
       this.source.pushAudio(data);
     }
+  }
+
+  /**
+   * A door opened inside `call` with no live view (setting recordAfterOpen): if it is the ring
+   * being recorded, the recording waits for the call's own video (RESUME_SILENCE_MS) and the
+   * call is kept up. False: not recorded (or already over), so the call can be hung up.
+   */
+  keepRecording(call: object, stop: () => void = () => undefined): boolean {
+    if (this.source?.call !== call || this.source.ended) {
+      return false;
+    }
+    this.source.expectMore(RESUME_SILENCE_MS);
+    this.source.afterEnd = stop;
+    return true;
   }
 
   /** The call is over (the intercom ended it, or it was hung up): so is its recording. */

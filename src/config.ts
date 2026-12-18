@@ -50,6 +50,7 @@ export interface ComelitPlatformConfig extends PlatformConfig {
   liveViewWithoutRing?: boolean | string;
   liveViewSound?: boolean | string;
   recording?: boolean | string;
+  recordAfterOpen?: boolean | string;
   doorVolume?: number | string;
   mediaStartTimeoutSeconds?: number;
   mediaSilenceSeconds?: number;
@@ -131,6 +132,12 @@ export interface Settings {
   liveViewSound: LiveViewSound;
   /** HomeKit Secure Video: each ring is recorded (needs the doorbell camera, a home hub and iCloud+). */
   recording: boolean;
+  /**
+   * When HomeKit opens the door inside a ring that is being recorded (the lock answering the ring,
+   * doctor mode, Next Visitor) with no live view open: keep the call up and its video coming for
+   * the recording until the intercom ends the call, instead of hanging up after the open.
+   */
+  recordAfterOpen: boolean;
   /** Gain on the intercom's audio to the Home app, in dB (0: as is). */
   doorVolumeDb: number;
   /** Hang up if no video or audio arrives this long after answering. */
@@ -302,6 +309,7 @@ export function resolveSettings(c: ComelitPlatformConfig): Settings {
     liveViewWithoutRing: bool('liveViewWithoutRing', false),
     liveViewSound: liveViewSound(),
     recording: bool('recording', false),
+    recordAfterOpen: bool('recordAfterOpen', false),
     doorVolumeDb: num('doorVolume', 12, (n) => n >= 0 && n <= 24),
     mediaStartTimeoutMs: pos('mediaStartTimeoutSeconds', 10, 1, 60) * 1000,
     mediaSilenceMs: pos('mediaSilenceSeconds', 5, 1, 60) * 1000,
@@ -344,6 +352,12 @@ export function settingsWarnings(s: Settings): string[] {
   }
   if (s.recording && s.camera && !s.enableNotifications) {
     w.push("Recording (HomeKit Secure Video) needs 'Listen for rings' (enableNotifications); without rings nothing is recorded.");
+  }
+  if (s.recordAfterOpen && !(s.recording && s.camera)) {
+    w.push("'Keep recording after the door opens' (recordAfterOpen) needs 'Record rings' (recording) and the doorbell camera; it does nothing without them.");
+  }
+  if (s.recordAfterOpen && s.recording && s.camera && s.doctorMode === 'off' && !s.nextVisitorSwitch && (s.answerMode === 'off' || s.answerMode === 'handshake')) {
+    w.push("'Keep recording after the door opens' (recordAfterOpen) only applies when the door opens inside a ring: the lock does that with 'Answer the ring' at answer-on-open or answer-on-view, and doctor mode and Next Visitor always do; with neither, it does nothing.");
   }
   if (s.doctorModeSensor && s.doctorMode !== 'switch') {
     w.push("The Doctor Mode sensor (doctorModeSensor) needs doctorMode 'switch'; it is not added.");

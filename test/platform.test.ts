@@ -1080,3 +1080,17 @@ test('names: a door renamed on the intercom renames its lock', () => {
   assert.strictEqual(lock.service.getCharacteristic('cn').value, 'Front gate');
   assert.ok(api.registered.has('uuid:homebridge-comelit-intercom-lock-0'));
 });
+
+test('recordAfterOpen: the call listener asks the recorder to keep recording only with the setting on (2.10.0)', () => {
+  assert.strictEqual(platform({ camera: true, recording: true }).p.recordingListener(platform({ camera: true, recording: true }).p.settings)?.keepRecording, undefined, 'off: hang up after the open, as before');
+  const { p } = platform({ camera: true, recording: true, recordAfterOpen: true });
+  const listener = p.recordingListener(p.settings);
+  assert.ok(listener?.keepRecording);
+  const asked: unknown[] = [];
+  const stop = () => undefined;
+  p.camera = { recorder: { keepRecording: (c: unknown, s: unknown) => (asked.push(c, s), true) } };
+  assert.strictEqual(listener.keepRecording(fake<object>('call'), stop), true);
+  assert.deepStrictEqual(asked, ['call', stop]);
+  p.camera = undefined;
+  assert.strictEqual(listener.keepRecording(fake<object>('call'), stop), false, 'no camera yet');
+});
