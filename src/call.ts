@@ -279,7 +279,7 @@ export class CallHandler {
 
   /** A live view swaps its own call `old` for a new one: a recording of it goes on across (see CallListener). */
   callReplacing(old: Call): void {
-    if (this.listener?.recordsOwnCall?.(old)) {
+    if (old.outbound && this.listener?.recordsOwnCall?.(old)) {
       this.listener.callReplacing?.(old);
     }
   }

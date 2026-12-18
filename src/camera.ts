@@ -60,6 +60,9 @@ interface Reconnect {
   attempts: number;
   timer?: NodeJS.Timeout;
   repeat: NodeJS.Timeout;
+  /** A try is running; `again`: run the next at once when it's done (a ring came meanwhile). */
+  busy?: boolean;
+  again?: boolean;
 }
 
 interface PendingSession {
@@ -548,12 +551,16 @@ export class DoorbellCamera implements CameraStreamingDelegate {
   ring(): void {
     this.ringAt = Date.now();
     const r = this.reconnect;
-    if (r && r.views.size > 0) {
-      // A new ring while live views wait for the panel: they take it at once (answered, in
-      // answer-on-view), rather than at the next try.
-      clearTimeout(r.timer);
-      r.timer = setTimeout(() => void this.tryReconnect(r), 0);
-      r.timer.unref?.();
+    if (r && r.views.size > 0 && this.settings.answerMode === 'answer-on-view') {
+      // A new ring while live views wait for the panel: they take it at once (answered), rather
+      // than at the next try. (In the other modes a ring isn't answered for a view.)
+      if (r.busy) {
+        r.again = true; // after the try that is running
+      } else {
+        clearTimeout(r.timer);
+        r.timer = setTimeout(() => void this.tryReconnect(r), 0);
+        r.timer.unref?.();
+      }
     }
     // HomeKit asks for the notification's picture within a second or two of the ring; the
     // intercom's first picture comes about 3 s after it. Hold such requests until it is here,
@@ -836,7 +843,7 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     // Views kept open after a ring's call ended are waiting for the panel: join them, rather
     // than call the panel now (it refuses for about 20 s after a call).
     // A new ring meanwhile is answered as usual (the waiting views follow it: see ring()).
-    const waiting = this.reconnect !== undefined && !this.getCall()?.ringingCall?.();
+    const waiting = this.reconnect !== undefined && !(this.settings.answerMode === 'answer-on-view' && this.getCall()?.ringingCall?.());
     const starting = waiting ? undefined : this.getCall()?.startMedia(this.settings.videoQuality === 'hd');
     if (starting) {
       let timedOut = false;
@@ -1017,7 +1024,7 @@ export class DoorbellCamera implements CameraStreamingDelegate {
    * Shows `media` (a call's live video and sound) in this view, and talk-back to it: at the
    * start, or when a reconnected call replaces the one the intercom ended (`fresh` false).
    */
-  private attachMedia(sessionID: string, active: ActiveSession, media: MediaSession, fresh: boolean): void {
+  private attachMedia(sessionID: string, active: ActiveSession, media: MediaSession, fresh: boolean, early: Buffer[] = []): void {
     active.media = media;
     media.markWatched?.(); // a viewer gets this call's live video (counts for unlocking: platform.isUnlockAllowed)
     // A reconnected call's first keyframe isn't the visitor's picture (they have usually gone in).
@@ -1050,6 +1057,9 @@ export class DoorbellCamera implements CameraStreamingDelegate {
         active.video?.stdin.write(unit);
       }
     };
+    for (const u of early) {
+      onVideo(u); // the call's first units, seen before this view was attached (reconnect)
+    }
     media.on('video', onVideo);
     const onAudio = (alaw: Buffer) => active.audio?.stdin.write(alaw);
     media.on('audio', onAudio);
@@ -1156,6 +1166,32 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     if (this.reconnect !== r) {
       return;
     }
+    if (r.busy) {
+      r.again = true;
+      return;
+    }
+    r.busy = true;
+    try {
+      await this.reconnectOnce(r);
+    } finally {
+      r.busy = false;
+    }
+    if (this.reconnect !== r) {
+      return;
+    }
+    const again = r.again;
+    r.again = false;
+    if (!again && Date.now() + this.reconnectTiming.retryMs >= r.deadline) {
+      this.giveUpReconnect(r);
+      return;
+    }
+    clearTimeout(r.timer);
+    r.timer = setTimeout(() => void this.tryReconnect(r), again ? 0 : this.reconnectTiming.retryMs);
+    r.timer.unref?.();
+  }
+
+  /** One try at calling the panel again for the waiting views (see tryReconnect). */
+  private async reconnectOnce(r: Reconnect): Promise<void> {
     if (r.views.size === 0) {
       this.endReconnect(r);
       return;
@@ -1180,11 +1216,14 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     if (media && video && !media.isEnded && this.reconnect === r && viewers.length > 0) {
       const continued = Boolean(this.settings.recordReconnect && !media.isRing && this.recorder?.adopt(media.callObject));
       this.endReconnect(r, continued);
+      const fedBefore = this.fed.has(media);
       for (const [id, a] of viewers) {
-        this.attachMedia(id, a, media, false);
+        this.attachMedia(id, a, media, false, early); // these views get the first units only
       }
       for (const u of early) {
-        media.emit('video', u); // the views and the keyframe cache, as if just arrived
+        if (!fedBefore) {
+          this.keyframes.push(u); // the cache's listener was added just now: it missed them
+        }
         if (continued) {
           this.recorder?.onCallVideo(media.callObject, u);
         }
@@ -1195,18 +1234,10 @@ export class DoorbellCamera implements CameraStreamingDelegate {
       );
       return;
     }
-    if (media && !media.isEnded && ![...this.active.values()].some((a) => a.media === media)) {
+    // Our own call nobody took: hung up. A ring is left alone (someone may be answering it).
+    if (media && !media.isEnded && !media.isRing && ![...this.active.values()].some((a) => a.media === media)) {
       void media.end(video ? 'no viewer' : 'no video after calling the panel again');
     }
-    if (this.reconnect !== r) {
-      return;
-    }
-    if (Date.now() + this.reconnectTiming.retryMs >= r.deadline) {
-      this.giveUpReconnect(r);
-      return;
-    }
-    r.timer = setTimeout(() => void this.tryReconnect(r), this.reconnectTiming.retryMs);
-    r.timer.unref?.();
   }
 
   /** The wait is over; `adopted`: the clip went on with the new call, else a clip held for it ends. */

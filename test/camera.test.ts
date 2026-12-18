@@ -747,3 +747,48 @@ test('reconnect: the last waiting view closing, or giving up, releases the clip 
     assert.ok(released.includes(ringCall), `${how}: released`);
   }
 });
+
+test('reconnect: in other answer modes a new ring during the wait changes nothing (its call is not answered for a view) (2.11.0 review)', async () => {
+  const ring = ringMedia();
+  const { cam, asked } = reconnectCamera([ring, null], { answerMode: 'answer-on-open' });
+  internals<{ reconnectTiming: object }>(cam).reconnectTiming = { firstMs: 60_000, retryMs: 60_000, videoWaitMs: 60, heldFrameMs: 10 };
+  pending(cam, 'nnnnnnnn-1');
+  await cam.startStream('nnnnnnnn-1', request('nnnnnnnn-1'));
+  for (const u of keyframeUnits()) ring.emit('video', u);
+  finish(ring);
+  await sleep(10);
+  const before = asked.length;
+  cam.ring();
+  await sleep(10);
+  assert.strictEqual(asked.length, before, 'no early try');
+  await cam.stopStream('nnnnnnnn-1', 'test');
+});
+
+test('reconnect: a ring while a try is running runs the next try at once, after it (2.11.0 review)', async () => {
+  const ring = ringMedia();
+  const second = ringMedia();
+  let release: () => void = () => undefined;
+  const { cam, asked } = reconnectCamera([ring, null, second]);
+  internals<{ reconnectTiming: object }>(cam).reconnectTiming = { firstMs: 10, retryMs: 60_000, videoWaitMs: 60, heldFrameMs: 10 };
+  const call = internals<{ getCall: () => { startMedia: () => Promise<unknown> } }>(cam).getCall();
+  const start = call.startMedia;
+  let slow = false;
+  call.startMedia = async () => {
+    if (slow) { slow = false; await new Promise<void>((r) => (release = r)); }
+    return start();
+  };
+  pending(cam, 'oooooooo-1');
+  await cam.startStream('oooooooo-1', request('oooooooo-1'));
+  for (const u of keyframeUnits()) ring.emit('video', u);
+  slow = true;
+  finish(ring);
+  await sleep(30); // the first try is running (held)
+  const during = asked.length;
+  cam.ring();
+  await sleep(10);
+  assert.strictEqual(asked.length, during, 'no second try alongside');
+  release();
+  await sleep(100);
+  assert.strictEqual(asked.length, during + 2, 'the held try, then one more at once, not after a minute');
+  await cam.stopStream('oooooooo-1', 'test');
+});
