@@ -1138,3 +1138,16 @@ test('duplicateUnlockSeconds: a door opened by Next Visitor or doctor mode count
   await new Promise((r) => setImmediate(r));
   assert.strictEqual(opens, 1, 'off: opens');
 });
+
+test('duplicateUnlockSeconds: an unconfirmed open of a door does not start the window; an actuator\'s does (2.11.0 review)', async () => {
+  const { p } = platform({ ringWindowSeconds: 0, duplicateUnlockSeconds: 10 });
+  const lock = lockOf(p);
+  let opens = 0;
+  p.openDoor = async () => { opens++; return { confirmed: false }; };
+  const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 2, 'not confirmed: a second try goes through');
+});

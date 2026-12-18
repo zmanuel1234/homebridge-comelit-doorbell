@@ -40,6 +40,8 @@ export const SOURCE_SILENCE_MS = 5_000;
 export const RESUME_SILENCE_MS = 15_000;
 /** While a clip waits for the reconnected live view (recordReconnect): its last picture again this often. */
 const HOLD_REPEAT_MS = 1_000;
+/** A live view's own call swapped for a new one (lock's pause, sound): the clip waits this long for it. */
+const SWAP_HOLD_MS = 20_000;
 /** An ended ring can still be fetched by a hub request this long after it ends. */
 const LATE_REQUEST_MS = 15_000;
 /** Motion stays on at least this long, so a short ring isn't missed by the hub. */
@@ -242,6 +244,9 @@ export class RingSource {
     const out: Buffer[] = [];
     for (let i = from; i < this.units.length; i++) {
       const type = nalType(this.units[i].data);
+      if (type === 6 || type === 9) {
+        continue; // SEI or access unit delimiter between the parameters and the slices
+      }
       if (type !== 7 && type !== 8 && type !== 5) {
         break;
       }
@@ -741,8 +746,8 @@ export class RingRecorder implements CameraRecordingDelegate {
   /** The call is over (the intercom ended it, or it was hung up): so is its recording. */
   onCallEnded(call: object): void {
     this.waiting.delete(call);
-    if (this.source?.call !== call) {
-      return;
+    if (this.source?.call !== call || this.held?.source.call === call) {
+      return; // not the clip's call, or the clip is already waiting past this call's end
     }
     const holdMs = this.held ? 0 : (this.reconnectHold?.(call) ?? 0);
     if (holdMs > 0) {
@@ -766,8 +771,8 @@ export class RingRecorder implements CameraRecordingDelegate {
    * going (as the live views show it), until the reconnected call continues it (adopt) or the
    * time is up.
    */
-  private hold(source: RingSource, ms: number): void {
-    this.log.info(`Doorbell camera: the ring's call ended; the recording waits up to ${Math.round(ms / 1000)} s for the live view to come back`);
+  private hold(source: RingSource, ms: number, why = "the ring's call ended"): void {
+    this.log.info(`Doorbell camera: ${why}; the recording waits up to ${Math.round(ms / 1000)} s for the live view to come back`);
     const again = source.latestKeyframeUnits();
     const repeat = setInterval(() => {
       for (const u of again) {
@@ -805,6 +810,25 @@ export class RingRecorder implements CameraRecordingDelegate {
     h.source.call = call;
     this.log.info('Doorbell camera: the live view is back; the recording goes on with it');
     return true;
+  }
+
+  /** A live view swaps the clip's own call for a new one (the lock's pause, the switch to sound): hold the clip across. */
+  callReplacing(old: object): void {
+    if (this.source?.call === old && !this.source.ended && !this.held) {
+      this.hold(this.source, SWAP_HOLD_MS, 'the live view calls the panel again');
+    }
+  }
+
+  /** ...and go on with `next`, or end it (no new call). */
+  callReplaced(old: object, next: object | undefined): void {
+    if (this.held?.source.call !== old) {
+      return;
+    }
+    if (next) {
+      this.adopt(next);
+    } else {
+      this.releaseHold(old);
+    }
   }
 
   /** The views of `call` won't reconnect after all (its call ended another way): end a clip held for it. */

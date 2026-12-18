@@ -612,14 +612,15 @@ test('reconnect: when the intercom ends a ring\'s call, the views stay on the la
   await sleep(5);
   assert.strictEqual(own.listenerCount('video'), 1 + 2, 'the keyframe cache and both views');
   const n = videoOf(cam).map((p) => p.stdin.written.length);
-  // the new call's video from its next parameters (SPS) on, as at the start of a view
+  // the new call's first parameters (SPS), seen while waiting, were replayed to the views, so
+  // they decode from there: every unit after it reaches them
   own.emit('video', Buffer.from([0, 0, 0, 1, 0x41, 9]));
   own.emit('video', Buffer.from([0, 0, 0, 1, 0x67, 9]));
   own.emit('video', Buffer.from([0, 0, 0, 1, 0x41, 9]));
-  assert.deepStrictEqual(videoOf(cam).map((p) => p.stdin.written.length), n.map((x) => x + 2), 'both views get the new call');
+  assert.deepStrictEqual(videoOf(cam).map((p) => p.stdin.written.length), n.map((x) => x + 3), 'both views get the new call, from its first keyframe');
   await sleep(30);
   const after = videoOf(cam).map((p) => p.stdin.written.length);
-  assert.deepStrictEqual(after, n.map((x) => x + 2), 'no more held pictures once live');
+  assert.deepStrictEqual(after, n.map((x) => x + 3), 'no more held pictures once live');
   for (const id of ['ffffffff-1', 'ffffffff-2']) await cam.stopStream(id, 'test');
   assert.strictEqual(own.ended, 1, 'the new call ends with the last viewer');
 });
@@ -681,7 +682,7 @@ test('recordReconnect: the recorder keeps the clip open while views will wait, a
   const own = ringMedia(ownCall, false);
   const { cam } = reconnectCamera([ring, own], { recordReconnect: true });
   const adopted: object[] = [];
-  internals<{ recorder: object }>(cam).recorder = { adopt: (c: object) => (adopted.push(c), true), releaseHold: () => undefined };
+  internals<{ recorder: object }>(cam).recorder = { adopt: (c: object) => (adopted.push(c), true), releaseHold: () => undefined, onCallVideo: () => undefined };
   const holdFor = (c: object) => internals<{ reconnectHoldFor(c: object): number }>(cam).reconnectHoldFor(c);
   assert.strictEqual(holdFor(ringCall), 0, 'nobody watching: no hold');
   pending(cam, 'jjjjjjjj-1');
@@ -704,4 +705,45 @@ test('recordReconnect off: no hold, and the reconnected call is not recorded (2.
   await cam.startStream('kkkkkkkk-1', request('kkkkkkkk-1'));
   assert.strictEqual(internals<{ reconnectHoldFor(c: object): number }>(cam).reconnectHoldFor((ring as unknown as { callObject: object }).callObject), 0);
   await cam.stopStream('kkkkkkkk-1', 'test');
+});
+
+test('reconnect: a new ring while views wait is taken at once, not at the next try (2.11.0 review)', async () => {
+  const ring = ringMedia();
+  const second = ringMedia();
+  const { cam, asked } = reconnectCamera([ring, second]);
+  internals<{ reconnectTiming: object }>(cam).reconnectTiming = { firstMs: 60_000, retryMs: 60_000, videoWaitMs: 60, heldFrameMs: 10 };
+  pending(cam, 'llllllll-1');
+  await cam.startStream('llllllll-1', request('llllllll-1'));
+  for (const u of keyframeUnits()) ring.emit('video', u);
+  finish(ring);
+  await sleep(10);
+  assert.strictEqual(asked.length, 1, 'waiting (first try in a minute)');
+  cam.ring();
+  await sleep(10);
+  assert.strictEqual(asked.length, 2, 'the new ring is asked for at once');
+  second.emit('video', Buffer.from([0, 0, 0, 1, 0x67, 9]));
+  await sleep(10);
+  assert.ok(second.listenerCount('video') >= 2, 'the view follows the new ring');
+  await cam.stopStream('llllllll-1', 'test');
+});
+
+test('reconnect: the last waiting view closing, or giving up, releases the clip held for the ring (2.11.0 review)', async () => {
+  for (const how of ['close', 'give up'] as const) {
+    const ringCall = {};
+    const ring = ringMedia(ringCall);
+    const { cam } = reconnectCamera(how === 'close' ? [ring] : [ring, null], { recordReconnect: true, reconnectSeconds: 1 });
+    const released: object[] = [];
+    internals<{ recorder: object }>(cam).recorder = { adopt: () => true, releaseHold: (c: object) => released.push(c), onCallVideo: () => undefined };
+    pending(cam, 'mmmmmmmm-1');
+    await cam.startStream('mmmmmmmm-1', request('mmmmmmmm-1'));
+    for (const u of keyframeUnits()) ring.emit('video', u);
+    finish(ring);
+    await sleep(5);
+    if (how === 'close') {
+      await cam.stopStream('mmmmmmmm-1', 'test');
+    } else {
+      while (released.length === 0) await sleep(10);
+    }
+    assert.ok(released.includes(ringCall), `${how}: released`);
+  }
 });

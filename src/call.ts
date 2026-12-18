@@ -96,6 +96,8 @@ export const SD_RESOLUTION: [number, number] = [320, 240];
 export const HD_RESOLUTION: [number, number] = [800, 480];
 
 interface Call {
+  /** Its end was passed on (callEnded): once, though both onFrame and activeCall see it. */
+  endNoticed?: boolean;
   conn0: number;
   conn1: number;
   /** Our next sequence number on this connection. */
@@ -162,6 +164,13 @@ export interface CallListener {
    * (setting recordReconnect): its video, sound and end then go to the listener too.
    */
   recordsOwnCall?: (call: object) => boolean;
+  /**
+   * A live view's own call (recorded as the rest of a ring) is being swapped for a new one (the
+   * lock's pause, or the switch to sound): keep the clip open across the hang-up...
+   */
+  callReplacing?: (old: object) => void;
+  /** ...and go on with `next` (undefined: no new call, the clip ends). */
+  callReplaced?: (old: object, next: object | undefined) => void;
 }
 
 export interface RingPreviewOptions {
@@ -258,10 +267,24 @@ export class CallHandler {
     }
   }
   private callEnded(call: Call): void {
+    if (call.endNoticed) {
+      return; // already passed on (the intercom's hang-up, then activeCall's clean-up)
+    }
+    call.endNoticed = true;
     this.keyframes.ended(call);
     if (!call.outbound || this.listener?.recordsOwnCall?.(call)) {
       this.listener?.ended(call);
     }
+  }
+
+  /** A live view swaps its own call `old` for a new one: a recording of it goes on across (see CallListener). */
+  callReplacing(old: Call): void {
+    if (this.listener?.recordsOwnCall?.(old)) {
+      this.listener.callReplacing?.(old);
+    }
+  }
+  callReplaced(old: Call, next: Call | undefined): void {
+    this.listener?.callReplaced?.(old, next);
   }
 
   /** Whether a frame from the intercom belongs to one of our own calls to the panel (not a ring). */
@@ -1260,6 +1283,7 @@ export class MediaSession extends EventEmitter {
     );
     // The old call is no longer this view's: its hang-up must not end the view.
     old.media = undefined;
+    this.handler.callReplacing(old); // a recording of this view goes on across the swap
     this.txHandle = undefined; // talk-back waits for the new call
     if (!old.ended) {
       if (this.audioHandle !== undefined) {
@@ -1298,6 +1322,9 @@ export class MediaSession extends EventEmitter {
         this.log?.debug(`call: calling the panel again ${what}, try ${attempt}: ${lastError.message}`);
       }
     }
+    if (!next || this.ended) {
+      this.handler.callReplaced(old, undefined);
+    }
     if (!next) {
       if (!this.ended) {
         this.log?.warn(`Doorbell camera: could not call the entrance panel again ${what} (${lastError?.message ?? 'no answer'}); ending the live view`);
@@ -1311,6 +1338,7 @@ export class MediaSession extends EventEmitter {
     }
     this.call = next;
     next.media = this; // (end() clears it)
+    this.handler.callReplaced(old, next);
     // The new call gets the same "no media yet" time as a new view (not "media stopped").
     this.lastMedia = 0;
     this.watchStart = Date.now();

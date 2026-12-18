@@ -135,7 +135,11 @@ export class LockAccessory {
     this.service.updateCharacteristic(Characteristic.LockCurrentState, Characteristic.LockCurrentState.UNSECURED);
     try {
       const result = await this.platform.openDoor(this.door);
-      this.openedAt = Date.now(); // sent and not refused: the door opened (or the actuator was sent)
+      if (result.confirmed || this.door.isActuator) {
+        // Opened (or an actuator, which never confirms): the window for repeated unlocks starts
+        // here, after any extra buzzes. An unconfirmed open of a door may not have opened it.
+        this.openedAt = Date.now();
+      }
       if (result.confirmed) {
         this.platform.log.info(`Door '${this.door.name}' opened`);
         this.platform.events.add('open', `Door '${this.door.name}' opened from HomeKit`);

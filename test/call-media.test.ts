@@ -595,3 +595,41 @@ test('recordAfterOpen: the call\'s video is asked in the ring preview\'s quality
   assert.ok(videoRequests.every((f) => f.body.toString('hex').includes(hd.slice(12))), 'HD video settings');
   await release(call);
 });
+
+test('a ring the intercom ends is passed on as ended once, though the clean-up sees it again (2.11.0 review)', async () => {
+  const { call } = setup('answer-on-view');
+  const ended: object[] = [];
+  call.setCallListener({ video: () => undefined, ended: (c) => ended.push(c) });
+  await ring(call);
+  await release(call);
+  assert.strictEqual(ended.length, 1, 'on the RELEASE');
+  call.busy(); // activeCall() drops the ended call
+  call.ringingCall();
+  assert.strictEqual(ended.length, 1, 'not again from the clean-up');
+});
+
+test('CallHandler + recorder: a held clip survives the clean-up of its ended ring and goes on with the reconnected call (2.11.0 review)', async () => {
+  const { call } = setup('answer-on-view');
+  const { RingRecorder } = await import('../src/recording.js');
+  const motion: boolean[] = [];
+  const r = new RingRecorder(quietLog(), (on) => motion.push(on), () => false, () => { throw new Error('not spawned here'); });
+  r.leftoverGapMs = 0;
+  r.updateRecordingActive(true);
+  r.updateRecordingConfiguration(fake({ videoCodec: { resolution: [1280, 720, 15], parameters: { bitRate: 800 } }, mediaContainerConfiguration: { fragmentLength: 4000 } }));
+  const held: { call?: object } = {};
+  r.reconnectHold = (c) => (c === held.call ? 30_000 : 0);
+  call.setCallListener({ video: (c, u) => r.onCallVideo(c, u), ended: (c) => r.onCallEnded(c) });
+  await ring(call);
+  const ringCall = call.ringingCall();
+  assert.ok(ringCall);
+  held.call = ringCall;
+  const idr = Buffer.concat([Buffer.from([0, 0, 0, 1, 0x65, 0x88]), Buffer.alloc(3000, 7)]);
+  for (const u of [Buffer.from([0, 0, 0, 1, 0x67, 1]), Buffer.from([0, 0, 0, 1, 0x68, 1]), idr, Buffer.from([0, 0, 0, 1, 0x41, 1])]) r.onCallVideo(ringCall, u);
+  assert.deepStrictEqual(motion, [true], 'recording');
+  await release(call);
+  call.busy(); // the second end notice that used to end the held clip
+  const own = {};
+  assert.deepStrictEqual(motion, [true], 'still recording after both end notices');
+  assert.strictEqual(r.adopt(own), true, 'still held: adopted');
+  r.shutdown();
+});

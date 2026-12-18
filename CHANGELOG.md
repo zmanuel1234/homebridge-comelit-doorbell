@@ -5,8 +5,9 @@
 Several devices watching one visitor (2026-12-18: four opens in 25 s for one visitor, and live views lost when the intercom ended the call).
 
 - **Live views stay open after the intercom ends a ring's call** (setting **Reconnect live views after a ring**, `reconnectSeconds`, 45 s by default, `0` for the old behaviour; needs **Live view without a ring**). The intercom ends the call by itself about 13 s after the door opens, and refuses a new call for about 20 s; every device's live view used to end there. Now the views stay on the last picture and the plugin calls the entrance panel again (first after about 20 s, then every 5 s, up to the setting's seconds after the call ended), and every device still watching gets the live picture back by itself. A live view opened during the wait joins it instead of calling the busy panel. Closing the last waiting view stops the calls.
-- **Record the reconnected live view** (setting `recordReconnect`, off by default): the ring's clip goes on with the reconnected view; the wait shows the last picture.
-- **Ignore repeated unlocks** (setting **Ignore repeated unlocks for**, `duplicateUnlockSeconds`, 10 s by default, `0` to turn off): an unlock from HomeKit within that time after the door opened (from HomeKit, doctor mode or Next Visitor) only shows Unlocked again, with no second open; the log says `unlock ignored`.
+- **Record the reconnected live view** (setting `recordReconnect`, off by default): the ring's clip goes on with the reconnected view, also across an unlock or the switch to sound in it; the wait shows the last picture.
+- A new ring while live views wait is answered at once; the reconnected view's picture never replaces the visitor's in the ring notification.
+- **Ignore repeated unlocks** (setting **Ignore repeated unlocks for**, `duplicateUnlockSeconds`, 10 s by default, `0` to turn off): an unlock from HomeKit within that time after the door opened (from HomeKit, doctor mode or Next Visitor) only shows Unlocked again, with no second open; the log says `unlock ignored`. An entrance open the intercom didn't confirm doesn't start the window.
 - The lock shows Locked again (target and state) 3 s after an open by doctor mode or Next Visitor, as after its own.
 
 ## 2.10.2 - 2026-12-18
