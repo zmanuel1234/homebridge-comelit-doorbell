@@ -742,3 +742,35 @@ test('recorder: the request waits for the fresh keyframe and logs that the first
   r.shutdown();
   await Promise.race([first.catch(() => undefined), new Promise((res) => setTimeout(res, 200))]);
 });
+
+test('recorder: keepRecording after a door open waits up to 15 s for the call\'s own video, only for the ring being recorded (2.10.0)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { r, motion } = recorder();
+  const call = asCall('call');
+  assert.strictEqual(r.keepRecording(call), false, 'nothing recorded yet');
+  ring(r, call);
+  assert.strictEqual(r.keepRecording(asCall('other')), false, 'another call');
+  assert.strictEqual(r.keepRecording(call), true);
+  t.mock.timers.tick(10_000); // no video for 10 s: past the usual 5 s, still recording
+  assert.deepStrictEqual(motion, [false, true]);
+  r.onCallVideo(call, p); // the call's own video comes: the usual 5 s again from here
+  t.mock.timers.tick(4_000);
+  assert.deepStrictEqual(motion, [false, true]);
+  t.mock.timers.tick(1_500);
+  assert.deepStrictEqual(motion, [false, true, false], 'ended 5 s after the last video');
+  assert.strictEqual(r.keepRecording(call), false, 'over');
+  r.shutdown();
+});
+
+test('recorder: keepRecording with no video after the open ends the recording after 15 s (2.10.0)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { r, motion } = recorder();
+  const call = asCall('call');
+  ring(r, call);
+  assert.strictEqual(r.keepRecording(call), true);
+  t.mock.timers.tick(14_900);
+  assert.deepStrictEqual(motion, [false, true]);
+  t.mock.timers.tick(200);
+  assert.deepStrictEqual(motion, [false, true, false]);
+  r.shutdown();
+});

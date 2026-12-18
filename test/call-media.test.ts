@@ -501,3 +501,49 @@ test('a video request that can\'t be sent is in the debug log, and the view goes
   await session.end('viewer closed'); // first, so a failed check can't leave the refresh timer running
   assert.ok(log.lines.includes('D call: video request not sent: socket closed'), log.lines.join('\n'));
 });
+
+test('recordAfterOpen: an open without a viewer in a ring being recorded keeps the call up and starts its video for the recording (2.10.0)', async () => {
+  const { call, client, sent } = setup('answer-on-open', { startTimeoutMs: 60_000, silenceMs: 60_000, videoRefreshMs: 60_000 });
+  const recorded: Buffer[] = [];
+  const kept: object[] = [];
+  call.setCallListener({ video: (_c, u) => recorded.push(u), ended: () => undefined, keepRecording: (c) => (kept.push(c), true) });
+  await ring(call);
+  const door = doorOf({ name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' });
+  const result = await call.openInCall(door);
+  assert.ok(result?.confirmed);
+  assert.strictEqual(kept.length, 1, 'asked once');
+  const o = ops(sent);
+  // answer, open, then the media setup (audio request, voice status, audio request, video request); no hang-up
+  assert.ok(o.indexOf('2d') > o.indexOf('c'), `answer, then open: ${o.join(' ')}`);
+  assert.ok(o.lastIndexOf('11') > o.indexOf('2d'), `video requested after the open: ${o.join(' ')}`);
+  assert.ok(!o.includes('e'), `not hung up: ${o.join(' ')}`);
+  assert.deepStrictEqual(client.opened.map((o) => o[1]), ['UDPM', 'RTPC', 'RTPC']);
+  // the call's video goes to the recording
+  handlerOf(client, 0x2004)(buildRtp({ marker: true, payloadType: 96, sequence: 1, timestamp: 0, ssrc: 2 }, Buffer.from([0x65, 9])));
+  assert.deepStrictEqual(recorded, [Buffer.from([0, 0, 0, 1, 0x65, 9])]);
+  // the intercom ends the call: the media ends without our hang-up
+  await release(call);
+  await until(() => client.closed.length === 3);
+  assert.ok(!ops(sent).includes('e'), 'never hung up by us');
+  assert.deepStrictEqual(client.closed.sort(), [0x2001, 0x2002, 0x2003]);
+});
+
+test('recordAfterOpen: a ring not being recorded is hung up after the open, as before (2.10.0)', async () => {
+  const { call, client, sent } = setup('answer-on-open');
+  call.setCallListener({ video: () => undefined, ended: () => undefined, keepRecording: () => false });
+  await ring(call);
+  const result = await call.openInCall(doorOf({ aptAddress: 'SB100001', outputIndex: 1 }));
+  assert.ok(result?.confirmed);
+  assert.deepStrictEqual(ops(sent), ['1', '3', 'c', '2d', 'e']);
+  assert.strictEqual(client.opened.length, 0, 'no media');
+});
+
+test('recordAfterOpen: media that fails to start after the open still lets the call be hung up (2.10.0)', async () => {
+  const { call, client, sent } = setup('answer-on-open');
+  call.setCallListener({ video: () => undefined, ended: () => undefined, keepRecording: () => true });
+  client.openChannel = async () => { throw new Error('refused'); };
+  await ring(call);
+  const result = await call.openInCall(doorOf({ aptAddress: 'SB100001', outputIndex: 1 }));
+  assert.ok(result?.confirmed);
+  assert.strictEqual(ops(sent).at(-1), 'e', `hung up: ${ops(sent).join(' ')}`);
+});

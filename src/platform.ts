@@ -7,7 +7,7 @@ import { DoorbellAccessory } from './accessories/doorbellAccessory.js';
 import { ActuatorSwitchAccessory } from './accessories/actuatorSwitch.js';
 import { LockAccessory } from './accessories/lockAccessory.js';
 import { authenticate } from './auth.js';
-import { CallHandler } from './call.js';
+import { CallHandler, type CallListener } from './call.js';
 import { DoorbellCamera } from './camera.js';
 import { EventLog, eventsFileFor } from './events.js';
 import { ChannelType, ViperMessageId } from './channels.js';
@@ -421,7 +421,7 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
    * What hears every call's video and end for recording. It looks the camera up at each call:
    * on the first connect the camera is only made after the call handler.
    */
-  recordingListener(s: Settings): { video: (call: object, unit: Buffer) => void; audio: (call: object, data: Buffer) => void; ended: (call: object) => void } | undefined {
+  recordingListener(s: Settings): CallListener | undefined {
     if (!s.camera || !s.recording) {
       return undefined;
     }
@@ -429,6 +429,8 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
       video: (c, unit) => this.camera?.recorder?.onCallVideo(c, unit),
       audio: (c, data) => this.camera?.recorder?.onCallAudio(c, data),
       ended: (c) => this.camera?.recorder?.onCallEnded(c),
+      // Keep recording after a door open inside the ring (setting recordAfterOpen).
+      ...(s.recordAfterOpen ? { keepRecording: (c: object) => this.camera?.recorder?.keepRecording(c) ?? false } : {}),
     };
   }
 

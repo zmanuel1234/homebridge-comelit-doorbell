@@ -259,3 +259,13 @@ test('settings form: the actuators list has its rows and an Add button (#59, 2.8
     { key: 'actuators', type: 'array', orderable: false, buttonText: 'Add an actuator', items: ['actuators[].name', 'actuators[].type'] },
   ]);
 });
+
+test('recordAfterOpen: off by default, and a warning without Record rings and the camera (2.10.0)', () => {
+  assert.strictEqual(resolveSettings({}).recordAfterOpen, false);
+  assert.strictEqual(resolveSettings({ recordAfterOpen: 'true' }).recordAfterOpen, true);
+  const warns = (c: Record<string, unknown>) => settingsWarnings(resolveSettings(c)).some((w) => /recordAfterOpen/.test(w));
+  assert.ok(warns({ recordAfterOpen: true }));
+  assert.ok(warns({ recordAfterOpen: true, recording: true }), 'no camera');
+  assert.ok(!warns({ recordAfterOpen: true, recording: true, camera: true }));
+  assert.ok(!warns({ recording: true, camera: true }));
+});

@@ -396,6 +396,13 @@
         "type": "boolean",
         "default": false,
         "description": "Records each ring, from the intercom's first picture until it stops sending video, as a HomeKit Secure Video clip in the Home app. Needs a home hub, iCloud+, and the camera set to Stream & Allow Recording in the Home app. With Record audio on in the Home app, the clip has the door's sound during the call."
+      },
+      "recordAfterOpen": {
+        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.recording === true || model.recording === 'true');" },
+        "title": "Keep recording after the door opens (experimental)",
+        "type": "boolean",
+        "default": false,
+        "description": "When the door is opened from HomeKit during a ring with no live view open (the lock with Answer the ring set to answer-on-open or answer-on-view, doctor mode, Next Visitor), keeps the call up so the clip goes on until the intercom ends the call (about 13 s after the open) and shows who comes in. Off: the call is hung up after the open and the clip ends there. The entrance panel stays busy for those seconds."
       }
     },
     "required": [
@@ -426,7 +433,8 @@
         "ringPreview",
         "liveViewWithoutRing",
         "liveViewSound",
-        "recording"
+        "recording",
+        "recordAfterOpen"
       ]
     },
     {

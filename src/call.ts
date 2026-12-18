@@ -144,6 +144,13 @@ export interface CallListener {
   video: (call: object, unit: Buffer) => void;
   audio?: (call: object, data: Buffer) => void;
   ended: (call: object) => void;
+  /**
+   * Called when a door opens inside `call` with no live view: true if it is a ring being
+   * recorded that should keep its video coming (setting recordAfterOpen); the recording then
+   * waits a little longer for the video, which pauses while the call's media starts. Absent or
+   * false: hang up after the open, as the app does.
+   */
+  keepRecording?: (call: object) => boolean;
 }
 
 export interface RingPreviewOptions {
@@ -528,6 +535,12 @@ export class CallHandler {
     const openBody = Buffer.concat([Buffer.from([0x00, 0x2d]), logicalAddress(door.aptAddress), Buffer.from([output & 0xff])]);
     const replyWait = this.wait(call, Opcode.OPEN_DOOR, 4000);
     await this.send(call, Flag.DATA, openBody, 'open in call');
+    if (!call.media && call.mediaStarting === undefined) {
+      // A ring being recorded with nobody watching (setting recordAfterOpen): its video starts
+      // now, not after the reply wait, so the recording's gap since the answer stays short. Its
+      // media then keeps the call from being hung up below.
+      void this.recordAfterOpen(call);
+    }
     const reply = await replyWait;
     // Inside a call the intercom only acknowledges the open (seen on a 6741W, 2026-11-08: the
     // door opened, no reply). A refusal ends the call with a cause, so no reply means accepted.
@@ -595,11 +608,16 @@ export class CallHandler {
     if (!call || (!call.outbound && this.mode !== 'answer-on-view')) {
       return null;
     }
+    return this.mediaFor(call, hd);
+  }
+
+  /** Answers `call` if needed and starts its video and audio, or returns the media it already has. */
+  private mediaFor(call: Call, hd: boolean): Promise<MediaSession | null> {
     if (!this.client) {
       throw new Error('no connection for media');
     }
     if (call.media) {
-      return call.media;
+      return Promise.resolve(call.media);
     }
     const client = this.client;
     // A second viewer arriving while the first is still setting up joins that setup.
@@ -627,6 +645,36 @@ export class CallHandler {
       call.mediaStarting = undefined;
     });
     return call.mediaStarting;
+  }
+
+  /**
+   * After a door open inside a ring that is being recorded (setting recordAfterOpen), with no
+   * live view: answering ended the ring preview, which fed the recording, so start the call's
+   * own video for the recording alone (nobody watches it) and keep the call up until the
+   * intercom ends it (about 13 s after an open), the video stops, or the recording time limit.
+   * Returns false (the caller hangs up) when there is nothing to record or the media fails.
+   */
+  private async recordAfterOpen(call: Call): Promise<boolean> {
+    if (!this.client || call.ended || !this.listener?.keepRecording?.(call)) {
+      return false;
+    }
+    this.log?.info('Doorbell camera: the door opened during a ring being recorded: keeping the call up to record who comes in');
+    try {
+      const session = await this.mediaFor(call, false);
+      if (!session) {
+        return false;
+      }
+      const cap = setTimeout(() => void session.end('recording time limit'), RECORDING_MAX_MS);
+      cap.unref?.();
+      session.once('end', (reason: string) => {
+        clearTimeout(cap);
+        this.log?.debug(`call: recording after the open ended (${reason})`);
+      });
+      return true;
+    } catch (e) {
+      this.log?.warn(`Doorbell camera: could not keep recording after the open (${(e as Error).message}); hanging up`);
+      return false;
+    }
   }
 
   private placing?: Promise<Call>;
