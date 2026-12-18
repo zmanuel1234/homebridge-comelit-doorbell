@@ -547,3 +547,51 @@ test('recordAfterOpen: media that fails to start after the open still lets the c
   assert.ok(result?.confirmed);
   assert.strictEqual(ops(sent).at(-1), 'e', `hung up: ${ops(sent).join(' ')}`);
 });
+
+test('recordAfterOpen: doctor mode in handshake mode: an extra buzz goes inside the call kept up for the recording (2.10.0)', async () => {
+  const { call, sent } = setup('handshake', { startTimeoutMs: 60_000, silenceMs: 60_000, videoRefreshMs: 60_000 });
+  call.setCallListener({ video: () => undefined, ended: () => undefined, keepRecording: () => true });
+  await ring(call);
+  const door = doorOf({ name: 'Entrance', index: 0, outputIndex: 1, aptAddress: 'SB100001' });
+  assert.ok((await call.openInCall(door, true))?.confirmed);
+  // buzz 2 (extraBuzzes → openOnce → openInCall without force): inside the call, not a separate open
+  const second = await call.openInCall(door);
+  assert.ok(second?.confirmed, 'opened in the call');
+  assert.strictEqual(ops(sent).filter((o) => o === '2d').length, 2);
+  assert.ok(!ops(sent).includes('e'), `still up: ${ops(sent).join(' ')}`);
+  await release(call);
+});
+
+test('recordAfterOpen: without a kept-up call, handshake mode still opens the normal way (2.10.0)', async () => {
+  const { call } = setup('handshake');
+  await ring(call);
+  assert.strictEqual(await call.openInCall(doorOf({ aptAddress: 'SB100001', outputIndex: 1 })), null);
+});
+
+test('recordAfterOpen: when the recording ends, the call kept up for it is hung up (2.10.0)', async () => {
+  const { call, client, sent } = setup('answer-on-open', { startTimeoutMs: 60_000, silenceMs: 60_000, videoRefreshMs: 60_000 });
+  let stop: (() => void) | undefined;
+  call.setCallListener({ video: () => undefined, ended: () => undefined, keepRecording: (_c, s) => ((stop = s), true) });
+  await ring(call);
+  assert.ok((await call.openInCall(doorOf({ aptAddress: 'SB100001', outputIndex: 1 })))?.confirmed);
+  assert.ok(stop);
+  assert.ok(!ops(sent).includes('e'));
+  stop();
+  await until(() => client.closed.length === 3);
+  assert.strictEqual(ops(sent).at(-1), 'e', `hung up: ${ops(sent).join(' ')}`);
+});
+
+test('recordAfterOpen: the call\'s video is asked in the ring preview\'s quality (2.10.0)', async () => {
+  const { call, sent } = setup('answer-on-open', { startTimeoutMs: 60_000, silenceMs: 60_000, videoRefreshMs: 60_000 });
+  call.enablePreview({ hd: true, onVideo: () => undefined });
+  call.setCallListener({ video: () => undefined, ended: () => undefined, keepRecording: () => true });
+  await ring(call);
+  await until(() => ops(sent).length >= 3);
+  const before = sent.length;
+  assert.ok((await call.openInCall(doorOf({ aptAddress: 'SB100001', outputIndex: 1 })))?.confirmed);
+  const videoRequests = sent.slice(before).map((f) => frameOf(f)).filter((f) => f.body.subarray(0, 4).toString('hex') === '00111432');
+  assert.ok(videoRequests.length >= 1);
+  const hd = videoSettings([800, 480], 0).toString('hex');
+  assert.ok(videoRequests.every((f) => f.body.toString('hex').includes(hd.slice(12))), 'HD video settings');
+  await release(call);
+});

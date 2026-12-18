@@ -54,6 +54,11 @@ const CALL_MAX_AGE_MS = 120_000;
 /** A waiter for any frame (see CallHandler.wait). */
 const ANY_FRAME = -2;
 /** Live view without a ring: the longest wait for each step of our call to the panel. */
+/**
+ * The longest the call is kept up for the recording after a door open (setting recordAfterOpen):
+ * enough to see who comes in; the intercom usually ends the call about 13 s after an open.
+ */
+export const RECORD_AFTER_OPEN_MAX_MS = 60_000;
 const OUTBOUND_STEP_MS = 5_000;
 /** Switching a live view to sound: tries to place the new call, and the pause before each. */
 const SOUND_REDIAL_ATTEMPTS = 3;
@@ -148,9 +153,10 @@ export interface CallListener {
    * Called when a door opens inside `call` with no live view: true if it is a ring being
    * recorded that should keep its video coming (setting recordAfterOpen); the recording then
    * waits a little longer for the video, which pauses while the call's media starts. Absent or
-   * false: hang up after the open, as the app does.
+   * false: hang up after the open, as the app does. `stop` is called when that recording ends,
+   * so the call's media (kept up only for it) can end too.
    */
-  keepRecording?: (call: object) => boolean;
+  keepRecording?: (call: object, stop: () => void) => boolean;
 }
 
 export interface RingPreviewOptions {
@@ -509,7 +515,11 @@ export class CallHandler {
    */
   async openInCall(door: Door, force = false, stillWanted?: () => boolean): Promise<OpenResult | null> {
     const call = this.ringingCall();
-    if (!call || !(force || this.mode === 'answer-on-open' || this.mode === 'answer-on-view')) {
+    // A ring we already answered and keep up (its media starting or running, e.g. for the
+    // recording after an open): further opens (extra buzzes) go inside it whatever the mode, as
+    // the panel refuses a separate open while it is in a call with us.
+    const keptUp = call !== undefined && call.answered && (call.media !== undefined || call.mediaStarting !== undefined);
+    if (!call || !(force || keptUp || this.mode === 'answer-on-open' || this.mode === 'answer-on-view')) {
       return null;
     }
     this.log?.debug('call: opening the door inside the call');
@@ -651,25 +661,47 @@ export class CallHandler {
    * After a door open inside a ring that is being recorded (setting recordAfterOpen), with no
    * live view: answering ended the ring preview, which fed the recording, so start the call's
    * own video for the recording alone (nobody watches it) and keep the call up until the
-   * intercom ends it (about 13 s after an open), the video stops, or the recording time limit.
+   * intercom ends it (about 13 s after an open), the recording ends (its video stopped, or its
+   * time limit), or RECORD_AFTER_OPEN_MAX_MS, whichever comes first.
    * Returns false (the caller hangs up) when there is nothing to record or the media fails.
    */
   private async recordAfterOpen(call: Call): Promise<boolean> {
-    if (!this.client || call.ended || !this.listener?.keepRecording?.(call)) {
+    if (!this.client || call.ended) {
+      return false;
+    }
+    let session: MediaSession | null | undefined;
+    let recordingOver = false;
+    // The recording ended: so does this call's media (and the call), unless a viewer joined it.
+    const stop = (): void => {
+      recordingOver = true;
+      if (session && !session.isEnded && !session.sawPicture) {
+        void session.end('the recording ended');
+      }
+    };
+    if (!this.listener?.keepRecording?.(call, stop)) {
       return false;
     }
     this.log?.info('Doorbell camera: the door opened during a ring being recorded: keeping the call up to record who comes in');
     try {
-      const session = await this.mediaFor(call, false);
+      // The quality the ring preview asked for (videoQuality), so the clip keeps it after the open.
+      session = await this.mediaFor(call, this.preview?.hd ?? false);
       if (!session) {
         return false;
       }
-      const cap = setTimeout(() => void session.end('recording time limit'), RECORDING_MAX_MS);
+      const s = session;
+      const cap = setTimeout(() => {
+        if (!s.sawPicture) {
+          void s.end('recording after the open: time limit');
+        }
+      }, RECORD_AFTER_OPEN_MAX_MS);
       cap.unref?.();
-      session.once('end', (reason: string) => {
+      s.once('end', (reason: string) => {
         clearTimeout(cap);
         this.log?.debug(`call: recording after the open ended (${reason})`);
       });
+      if (recordingOver) {
+        stop(); // the recording ended while the media was starting
+      }
       return true;
     } catch (e) {
       this.log?.warn(`Doorbell camera: could not keep recording after the open (${(e as Error).message}); hanging up`);

@@ -356,6 +356,9 @@ export function settingsWarnings(s: Settings): string[] {
   if (s.recordAfterOpen && !(s.recording && s.camera)) {
     w.push("'Keep recording after the door opens' (recordAfterOpen) needs 'Record rings' (recording) and the doorbell camera; it does nothing without them.");
   }
+  if (s.recordAfterOpen && s.recording && s.camera && s.doctorMode === 'off' && !s.nextVisitorSwitch && (s.answerMode === 'off' || s.answerMode === 'handshake')) {
+    w.push("'Keep recording after the door opens' (recordAfterOpen) only applies when the door opens inside a ring: the lock does that with 'Answer the ring' at answer-on-open or answer-on-view, and doctor mode and Next Visitor always do; with neither, it does nothing.");
+  }
   if (s.doctorModeSensor && s.doctorMode !== 'switch') {
     w.push("The Doctor Mode sensor (doctorModeSensor) needs doctorMode 'switch'; it is not added.");
   }

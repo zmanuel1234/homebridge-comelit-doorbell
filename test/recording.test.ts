@@ -774,3 +774,16 @@ test('recorder: keepRecording with no video after the open ends the recording af
   assert.deepStrictEqual(motion, [false, true, false]);
   r.shutdown();
 });
+
+test('recorder: keepRecording\'s stop is called once when that recording ends (2.10.0)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { r } = recorder();
+  const call = asCall('call');
+  ring(r, call);
+  let stops = 0;
+  assert.strictEqual(r.keepRecording(call, () => stops++), true);
+  r.onCallEnded(call);
+  r.onCallEnded(call);
+  assert.strictEqual(stops, 1);
+  r.shutdown();
+});

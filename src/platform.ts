@@ -430,7 +430,7 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
       audio: (c, data) => this.camera?.recorder?.onCallAudio(c, data),
       ended: (c) => this.camera?.recorder?.onCallEnded(c),
       // Keep recording after a door open inside the ring (setting recordAfterOpen).
-      ...(s.recordAfterOpen ? { keepRecording: (c: object) => this.camera?.recorder?.keepRecording(c) ?? false } : {}),
+      ...(s.recordAfterOpen ? { keepRecording: (c: object, stop: () => void) => this.camera?.recorder?.keepRecording(c, stop) ?? false } : {}),
     };
   }
 

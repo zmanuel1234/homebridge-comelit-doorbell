@@ -214,6 +214,9 @@ export class RingSource {
     }
   }
 
+  /** Called once when this recording ends (the call kept up for it after an open can end too). */
+  afterEnd?: () => void;
+
   end(): void {
     if (this.ended) {
       return;
@@ -224,6 +227,7 @@ export class RingSource {
     clearTimeout(this.capTimer);
     clearTimeout(this.silenceTimer);
     this.onEnd(this);
+    this.afterEnd?.();
   }
 
   /** Where the latest keyframe group starts, for a second request that shouldn't replay the ring. */
@@ -699,11 +703,12 @@ export class RingRecorder implements CameraRecordingDelegate {
    * being recorded, the recording waits for the call's own video (RESUME_SILENCE_MS) and the
    * call is kept up. False: not recorded (or already over), so the call can be hung up.
    */
-  keepRecording(call: object): boolean {
+  keepRecording(call: object, stop: () => void = () => undefined): boolean {
     if (this.source?.call !== call || this.source.ended) {
       return false;
     }
     this.source.expectMore(RESUME_SILENCE_MS);
+    this.source.afterEnd = stop;
     return true;
   }
 

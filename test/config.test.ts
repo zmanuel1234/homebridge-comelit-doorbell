@@ -266,6 +266,10 @@ test('recordAfterOpen: off by default, and a warning without Record rings and th
   const warns = (c: Record<string, unknown>) => settingsWarnings(resolveSettings(c)).some((w) => /recordAfterOpen/.test(w));
   assert.ok(warns({ recordAfterOpen: true }));
   assert.ok(warns({ recordAfterOpen: true, recording: true }), 'no camera');
-  assert.ok(!warns({ recordAfterOpen: true, recording: true, camera: true }));
+  assert.ok(!warns({ recordAfterOpen: true, recording: true, camera: true, answerMode: 'answer-on-open' }));
+  assert.ok(!warns({ recordAfterOpen: true, recording: true, camera: true, doctorMode: 'switch' }));
+  assert.ok(!warns({ recordAfterOpen: true, recording: true, camera: true, nextVisitorSwitch: true }));
   assert.ok(!warns({ recording: true, camera: true }));
+  // no way to open inside a ring: the lock opens the normal way, and no doctor mode or Next Visitor
+  assert.ok(settingsWarnings(resolveSettings({ recordAfterOpen: true, recording: true, camera: true })).some((w) => /only applies when the door opens inside a ring/.test(w)));
 });

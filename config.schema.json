@@ -402,7 +402,7 @@
         "title": "Keep recording after the door opens (experimental)",
         "type": "boolean",
         "default": false,
-        "description": "When the door is opened from HomeKit during a ring with no live view open (the lock with Answer the ring set to answer-on-open or answer-on-view, doctor mode, Next Visitor), keeps the call up so the clip goes on until the intercom ends the call (about 13 s after the open) and shows who comes in. Off: the call is hung up after the open and the clip ends there. The entrance panel stays busy for those seconds."
+        "description": "When the door is opened from HomeKit during a ring with no live view open (the lock with Answer the ring set to answer-on-open or answer-on-view, doctor mode, Next Visitor), keeps the call up so the clip goes on until the intercom ends the call (about 13 s after the open), the video stops, or 60 s, and shows who comes in. Off: the call is hung up after the open and the clip ends there. The entrance panel stays busy for those seconds."
       }
     },
     "required": [
