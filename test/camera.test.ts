@@ -563,7 +563,9 @@ const finish = (m: FakeMedia, reason = 'the intercom ended the call') => (m as F
 const keyframeUnits = (): Buffer[] => [[0x67, 1], [0x68, 2], [0x65, ...Array<number>(2100).fill(3)], [0x41, 4]].map((u) => Buffer.from([0, 0, 0, 1, ...u]));
 
 function reconnectCamera(medias: Array<FakeMedia | null>, config: Record<string, unknown> = {}) {
-  const settings = resolveSettings({ camera: true, answerMode: 'answer-on-view', host: 'h', token: 't', talkBack: false, liveViewWithoutRing: true, reconnectSeconds: 1, ...config });
+  const all = { camera: true, answerMode: 'answer-on-view', host: 'h', token: 't', talkBack: false, liveViewWithoutRing: true, reconnectSeconds: 1, ...config };
+  // Short windows for the tests (the settings raise 1-24 s to 25 s): set directly.
+  const settings = { ...resolveSettings(all), reconnectMs: Number(all.reconnectSeconds) * 1000 };
   const asked: number[] = [];
   // Like CallHandler.startMedia: every viewer of a call gets its media; once it ends, the next.
   const call = {
@@ -791,4 +793,28 @@ test('reconnect: a ring while a try is running runs the next try at once, after 
   await sleep(100);
   assert.strictEqual(asked.length, during + 2, 'the held try, then one more at once, not after a minute');
   await cam.stopStream('oooooooo-1', 'test');
+});
+
+test('reconnect: a live view that came back, or waited in vain, says so in Recent events (2.11.1)', async () => {
+  for (const back of [true, false]) {
+    const ring = ringMedia();
+    const own = ringMedia({}, false);
+    const { cam } = reconnectCamera(back ? [ring, own] : [ring, null], { reconnectSeconds: 1 });
+    const events: string[] = [];
+    internals<{ onEvent: (k: string, t: string) => void }>(cam).onEvent = (_k, t) => events.push(t);
+    pending(cam, 'pppppppp-1');
+    await cam.startStream('pppppppp-1', request('pppppppp-1'));
+    for (const u of keyframeUnits()) ring.emit('video', u);
+    finish(ring);
+    if (back) {
+      while (own.listenerCount('video') === 0) await sleep(5);
+      own.emit('video', Buffer.from([0, 0, 0, 1, 0x67, 9]));
+      await sleep(10);
+      await cam.stopStream('pppppppp-1', 'test');
+      assert.match(events.join('|'), /Live view, \d+ s \(call ended; back after \d+ s\)/);
+    } else {
+      while (events.length === 0) await sleep(20);
+      assert.match(events.join('|'), /Live view, \d+ s \(call ended; the entrance didn't answer again\)/);
+    }
+  }
 });

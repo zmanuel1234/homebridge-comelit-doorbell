@@ -63,6 +63,10 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
   /** Doors and cameras the accessories were last built from, to skip rebuilding them on every reconnect. */
   private builtFrom?: string;
   private lastRingAt = 0;
+  /** When the last ring came (Date.now(); 0: none yet). */
+  get lastRing(): number {
+    return this.lastRingAt;
+  }
   /** Recent events, for the Recent events tab in the plugin's settings. */
   readonly events: EventLog;
   /** Since when the intercom is not connected (from startup until the first connection); undefined while connected. */

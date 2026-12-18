@@ -111,7 +111,7 @@
     $('tabSettings').addEventListener('click', () => showTab('settings'));
     $('tabEvents').addEventListener('click', () => showTab('events'));
 
-    const ICONS = { ring: '🔔', open: '🔓', actuator: '💡', 'open-failed': '⚠️', refused: '⛔', view: '📷', mode: '🔁', connected: '🔌', disconnected: '📴', start: '▶️' };
+    const ICONS = { ring: '🔔', open: '🔓', actuator: '💡', 'open-failed': '⚠️', refused: '⛔', ignored: '↩️', view: '📷', mode: '🔁', connected: '🔌', disconnected: '📴', start: '▶️' };
     let shown = [];
     const pad = (n) => String(n).padStart(2, '0');
     const time = (t) => {

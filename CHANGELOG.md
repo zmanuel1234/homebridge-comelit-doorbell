@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.11.1 - 2026-12-18
+
+A clearer settings page, after a user-experience review of 2.11.0.
+
+- **Settings page:** the Door section is split into **Unlocking** (unlock window, ignore repeated unlocks, buzzes, actuators), **Let visitors in automatically** (doctor mode, Next Visitor) and **Sensors**. Shorter descriptions for **Answer the ring**, **Sound in live view without a ring** and the recording settings.
+- **Renamed:** **Reconnect live views after the call ends (seconds, 0 = off)**, **Ignore repeated unlocks for (seconds, 0 = off)**, **Recording: keep going after the door opens** and **Recording: include the reconnected live view** (shown as a pair), and under Advanced **Network: retry after** and **Network: longest retry wait** (so they aren't mistaken for the live view's reconnect). The config keys are unchanged.
+- **Shown only when they can work:** reconnecting live views (and recording them) only with **Answer the ring** at `answer-on-view`, the only mode where live views share the ring's call; recording the reconnected view only with reconnecting on; keeping the recording after an open only when a door can open inside a ring (answer-on-open, answer-on-view, doctor mode or Next Visitor). A `reconnectSeconds` set in another mode is warned about in the log.
+- **Reconnect values of 1 to 24 s become 25 s** (the entrance panel takes no new call for about 20 s, so less could never work); the log says so.
+- **Ignore repeated unlocks:** a new ring since the open starts fresh, so a second visitor (or the inner door) is never ignored. An ignored unlock is listed in Recent events as ↩️ *ignored* (it used to look like an open, and counted as the ring's open).
+- **Recent events:** a live view after a ring says whether it came back once the intercom ended the call (`Live view, 75 s (call ended; back after 22 s)`) or not.
+
 ## 2.11.0 - 2026-12-18
 
 Several devices watching one visitor (2026-12-18: four opens in 25 s for one visitor, and live views lost when the intercom ended the call).

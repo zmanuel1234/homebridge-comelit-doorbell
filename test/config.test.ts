@@ -286,7 +286,21 @@ test('reconnectSeconds, recordReconnect, duplicateUnlockSeconds: defaults, limit
   assert.strictEqual(bad.duplicateUnlockMs, 10_000);
   assert.ok(bad.invalid.some((w) => /reconnectSeconds/.test(w)) && bad.invalid.some((w) => /duplicateUnlockSeconds/.test(w)));
   const warns = (c: Record<string, unknown>) => settingsWarnings(resolveSettings(c)).some((w) => /recordReconnect/.test(w));
-  assert.ok(warns({ recordReconnect: true, recording: true, camera: true }), 'no live view without a ring');
-  assert.ok(!warns({ recordReconnect: true, recording: true, camera: true, liveViewWithoutRing: true }));
-  assert.ok(warns({ recordReconnect: true, recording: true, camera: true, liveViewWithoutRing: true, reconnectSeconds: 0 }));
+  const ok = { recordReconnect: true, recording: true, camera: true, liveViewWithoutRing: true, answerMode: 'answer-on-view' };
+  assert.ok(warns({ ...ok, liveViewWithoutRing: false }), 'no live view without a ring');
+  assert.ok(!warns(ok));
+  assert.ok(warns({ ...ok, reconnectSeconds: 0 }));
+  assert.ok(warns({ ...ok, answerMode: 'answer-on-open' }), 'needs answer-on-view (2.11.1)');
+});
+
+test('reconnectSeconds: 1-24 become 25 (the panel refuses new calls for about 20 s); set in another answer mode, a warning (2.11.1)', () => {
+  const short = resolveSettings({ reconnectSeconds: 10 });
+  assert.strictEqual(short.reconnectMs, 25_000);
+  assert.ok(short.invalid.some((w) => /reconnectSeconds: 10 is too short/.test(w)));
+  assert.strictEqual(resolveSettings({ reconnectSeconds: 25 }).invalid.length, 0);
+  const modeWarn = (c: Record<string, unknown>) => settingsWarnings(resolveSettings({ camera: true, liveViewWithoutRing: true, ...c })).some((w) => /only works with 'Answer the ring' at answer-on-view/.test(w));
+  assert.ok(modeWarn({ reconnectSeconds: 45, answerMode: 'answer-on-open' }));
+  assert.ok(!modeWarn({ answerMode: 'answer-on-open' }), 'the default is not warned about');
+  assert.ok(!modeWarn({ reconnectSeconds: 45, answerMode: 'answer-on-view' }));
+  assert.ok(!modeWarn({ reconnectSeconds: 0, answerMode: 'off' }));
 });

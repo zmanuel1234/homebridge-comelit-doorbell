@@ -1151,3 +1151,26 @@ test('duplicateUnlockSeconds: an unconfirmed open of a door does not start the w
   await new Promise((r) => setImmediate(r));
   assert.strictEqual(opens, 2, 'not confirmed: a second try goes through');
 });
+
+test('duplicateUnlockSeconds: a new ring after the open starts fresh (another visitor); the ignored unlock is its own event (2.11.1)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { p } = platform({ ringWindowSeconds: 0, duplicateUnlockSeconds: 10 });
+  const lock = lockOf(p);
+  let opens = 0;
+  p.openDoor = async () => { opens++; return { confirmed: true }; };
+  const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(4_000);
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 1, 'same visitor: ignored');
+  const ignored = p.events.list().filter((e) => e.kind === 'ignored');
+  assert.strictEqual(ignored.length, 1);
+  assert.match(ignored[0].text, /ignored \(the door opened 4 s before\)/);
+  t.mock.timers.tick(2_000);
+  internals<{ lastRingAt: number }>(p).lastRingAt = Date.now(); // another ring
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 2, 'a new ring: opens');
+});
