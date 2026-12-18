@@ -9,7 +9,7 @@ import { LockAccessory } from './accessories/lockAccessory.js';
 import { authenticate } from './auth.js';
 import { CallHandler, type CallListener } from './call.js';
 import { DoorbellCamera } from './camera.js';
-import { EventLog, eventsFileFor } from './events.js';
+import { EventLog, eventsFileFor, SAME_RING_MS } from './events.js';
 import { ChannelType, ViperMessageId } from './channels.js';
 import { IconaBridgeClient } from './client.js';
 import { callHandlerMode, type ComelitPlatformConfig, reconnectDelay, resolveSettings, type Settings, settingsWarnings, actuatorKey, type ActuatorType } from './config.js';
@@ -63,9 +63,14 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
   /** Doors and cameras the accessories were last built from, to skip rebuilding them on every reconnect. */
   private builtFrom?: string;
   private lastRingAt = 0;
-  /** When the last ring came (Date.now(); 0: none yet). */
-  get lastRing(): number {
-    return this.lastRingAt;
+  /**
+   * When the latest ring started (Date.now(); 0: none yet). One ring is reported several ways
+   * (push, the call's INVITE, alerting): reports within SAME_RING_MS of its start are the same
+   * ring and don't move it (as in Recent events).
+   */
+  private ringStartAt = 0;
+  get ringStart(): number {
+    return this.ringStartAt;
   }
   /** Recent events, for the Recent events tab in the plugin's settings. */
   readonly events: EventLog;
@@ -681,6 +686,9 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
     this.log.debug(`Event: ${event.eventType} from ${event.aptAddress}`);
     if (event.eventType === 'doorbell_ring') {
       this.lastRingAt = Date.now();
+      if (this.lastRingAt - this.ringStartAt >= SAME_RING_MS) {
+        this.ringStartAt = this.lastRingAt;
+      }
       this.events.add('ring', 'Ring');
       this.doorbellAccessory?.triggerRing();
       this.camera?.ring();

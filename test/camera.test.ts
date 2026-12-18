@@ -818,3 +818,22 @@ test('reconnect: a live view that came back, or waited in vain, says so in Recen
     }
   }
 });
+
+test('reconnect: a live view opened while the entrance is busy, that never got a picture back, says so in Recent events (2.11.1 review)', async () => {
+  const ring = ringMedia();
+  const { cam } = reconnectCamera([ring, null], { reconnectSeconds: 1 });
+  internals<{ reconnectTiming: object }>(cam).reconnectTiming = { firstMs: 60_000, retryMs: 60_000, videoWaitMs: 60, heldFrameMs: 10 };
+  const events: string[] = [];
+  internals<{ onEvent: (k: string, t: string) => void }>(cam).onEvent = (_k, t) => events.push(t);
+  pending(cam, 'qqqqqqqq-1');
+  await cam.startStream('qqqqqqqq-1', request('qqqqqqqq-1'));
+  for (const u of keyframeUnits()) ring.emit('video', u);
+  finish(ring);
+  await sleep(10);
+  pending(cam, 'qqqqqqqq-2');
+  await cam.startStream('qqqqqqqq-2', request('qqqqqqqq-2'));
+  await sleep(30);
+  await cam.stopStream('qqqqqqqq-2', 'test');
+  assert.match(events.join('|'), /Live view, \d+ s \(opened while the entrance was busy; it did not answer again\)/);
+  await cam.stopStream('qqqqqqqq-1', 'test');
+});

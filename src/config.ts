@@ -398,7 +398,7 @@ export function settingsWarnings(s: Settings): string[] {
     w.push("'Recording: include the reconnected live view' (recordReconnect) needs 'Record rings' (recording), the doorbell camera, 'Live view without a ring' (liveViewWithoutRing), 'Answer the ring' at answer-on-view and 'Reconnect live views' (reconnectSeconds) above 0; it does nothing without them.");
   }
   if (s.explicitReconnect && s.reconnectMs > 0 && s.camera && s.liveViewWithoutRing && s.answerMode !== 'answer-on-view') {
-    w.push("'Reconnect live views' (reconnectSeconds) only works with 'Answer the ring' at answer-on-view (in the other modes a live view never shares the ring's call); it does nothing now.");
+    w.push("'Reconnect live views' (reconnectSeconds) only works with 'Answer the ring' at answer-on-view (in the other modes a live view never shares the ring's call); it does nothing now. Switch 'Answer the ring' to answer-on-view, or remove reconnectSeconds in the plugin's JSON config (the settings page hides it in this mode).");
   }
   if (s.doctorModeSensor && s.doctorMode !== 'switch') {
     w.push("The Doctor Mode sensor (doctorModeSensor) needs doctorMode 'switch'; it is not added.");
