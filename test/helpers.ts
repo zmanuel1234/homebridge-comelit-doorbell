@@ -182,6 +182,7 @@ interface LockInternals {
   opening: boolean;
   triggerOpen(): Promise<void>;
   refresh(): void;
+  showOpened(repeat?: boolean): void;
   checkReachable(): void;
   [member: string]: unknown;
 }

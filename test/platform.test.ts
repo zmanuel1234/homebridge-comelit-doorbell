@@ -117,7 +117,7 @@ test('reconnects with the same doors do not rebuild or re-save the accessories',
 });
 
 test('a second tap while the door is opening sends one open', async () => {
-  const { p } = platform({ ringWindowSeconds: 0 });
+  const { p } = platform({ ringWindowSeconds: 0, duplicateUnlockSeconds: 0 });
   const lock = lockOf(p);
   let opens = 0;
   const gate: { finish?: (result: { confirmed: boolean }) => void } = {};
@@ -1093,4 +1093,61 @@ test('recordAfterOpen: the call listener asks the recorder to keep recording onl
   assert.deepStrictEqual(asked, ['call', stop]);
   p.camera = undefined;
   assert.strictEqual(listener.keepRecording(fake<object>('call'), stop), false, 'no camera yet');
+});
+
+test('duplicateUnlockSeconds: an unlock soon after the door opened shows Unlocked without a second open (2.11.0)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { p } = platform({ ringWindowSeconds: 0, duplicateUnlockSeconds: 10 });
+  const lock = lockOf(p);
+  let opens = 0;
+  p.openDoor = async () => { opens++; return { confirmed: true }; };
+  const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
+  const current = lock.service.getCharacteristic(p.Characteristic.LockCurrentState);
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 1);
+  t.mock.timers.tick(6_000); // relocked after 3 s
+  assert.strictEqual(current.value, p.Characteristic.LockCurrentState.SECURED);
+  target.set(0); // 6 s after the open: another device, or a second tap
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 1, 'no second open');
+  assert.strictEqual(current.value, p.Characteristic.LockCurrentState.UNSECURED, 'shown as Unlocked');
+  t.mock.timers.tick(3_000);
+  assert.strictEqual(current.value, p.Characteristic.LockCurrentState.SECURED, 'and Locked again');
+  assert.strictEqual(target.value, p.Characteristic.LockTargetState.SECURED);
+  t.mock.timers.tick(2_000); // 11 s after the open: past the window
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 2);
+});
+
+test('duplicateUnlockSeconds: a door opened by Next Visitor or doctor mode counts too; 0 turns it off (2.11.0)', async () => {
+  const on = platform({ ringWindowSeconds: 0 });
+  const lockOn = lockOf(on.p);
+  let opens = 0;
+  on.p.openDoor = async () => { opens++; return { confirmed: true }; };
+  lockOn.showOpened(); // Next Visitor opened it
+  lockOn.service.getCharacteristic(on.p.Characteristic.LockTargetState).set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 0, 'default 10 s: ignored');
+  const off = platform({ ringWindowSeconds: 0, duplicateUnlockSeconds: 0 });
+  const lockOff = lockOf(off.p);
+  off.p.openDoor = async () => { opens++; return { confirmed: true }; };
+  lockOff.showOpened();
+  lockOff.service.getCharacteristic(off.p.Characteristic.LockTargetState).set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 1, 'off: opens');
+});
+
+test('duplicateUnlockSeconds: an unconfirmed open of a door does not start the window; an actuator\'s does (2.11.0 review)', async () => {
+  const { p } = platform({ ringWindowSeconds: 0, duplicateUnlockSeconds: 10 });
+  const lock = lockOf(p);
+  let opens = 0;
+  p.openDoor = async () => { opens++; return { confirmed: false }; };
+  const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 2, 'not confirmed: a second try goes through');
 });

@@ -38,6 +38,32 @@ import { createRequire } from 'node:module';
 
 /** A new viewer of an ongoing call starts from the latest keyframe if it is this recent. */
 const FRESH_KEYFRAME_MS = 10_000;
+/**
+ * After the intercom ends a ring's call with live views open (setting reconnectSeconds): the
+ * first call to the panel this long after (it takes a new call about 20 s after one ends: the
+ * 14:17:50 view of 2026-12-18 failed 9 s after), then one every RECONNECT_RETRY_MS.
+ */
+const RECONNECT_FIRST_MS = 20_000;
+const RECONNECT_RETRY_MS = 5_000;
+/** A reconnected call that sends no video within this long is ended and tried again. */
+const RECONNECT_VIDEO_WAIT_MS = 8_000;
+/** While waiting, the last picture is sent to the views again this often (the Home app would freeze or give up). */
+const HELD_FRAME_MS = 1_000;
+
+/** Live views kept open after the intercom ended a ring's call, until the panel takes a new one. */
+interface Reconnect {
+  /** The ring's call that ended (the recorder may hold its clip: released unless adopted). */
+  ringCall: object;
+  views: Set<string>;
+  endedAt: number;
+  deadline: number;
+  attempts: number;
+  timer?: NodeJS.Timeout;
+  repeat: NodeJS.Timeout;
+  /** A try is running; `again`: run the next at once when it's done (a ring came meanwhile). */
+  busy?: boolean;
+  again?: boolean;
+}
 
 interface PendingSession {
   address: string;
@@ -61,6 +87,10 @@ interface ActiveSession {
   capture?: MediaCapture;
   media?: MediaSession | null;
   cleanup: Array<() => void>;
+  /** Undoes the binding to the current call's media (attachMedia), when it is swapped or the view ends. */
+  unbind: Array<() => void>;
+  /** The Home app's stream (ports and keys), for talk-back on a reconnected call. */
+  p: PendingSession;
   /** For the summary line when the view ends. */
   stats: ViewStats;
 }
@@ -401,6 +431,7 @@ export class DoorbellCamera implements CameraStreamingDelegate {
         () => new hap.HDSProtocolError(hap.HDSProtocolSpecificErrorReason.NOT_ALLOWED),
         settings.doorVolumeDb,
       );
+      this.recorder.reconnectHold = (call) => this.reconnectHoldFor(call);
       // The camera's own motion sensor: the home hub records while it shows motion, which the
       // recorder sets for a ring.
       this.motionService = new hap.Service.MotionSensor('Recording', MOTION_SUBTYPE);
@@ -519,6 +550,18 @@ export class DoorbellCamera implements CameraStreamingDelegate {
 
   ring(): void {
     this.ringAt = Date.now();
+    const r = this.reconnect;
+    if (r && r.views.size > 0 && this.settings.answerMode === 'answer-on-view') {
+      // A new ring while live views wait for the panel: they take it at once (answered), rather
+      // than at the next try. (In the other modes a ring isn't answered for a view.)
+      if (r.busy) {
+        r.again = true; // after the try that is running
+      } else {
+        clearTimeout(r.timer);
+        r.timer = setTimeout(() => void this.tryReconnect(r), 0);
+        r.timer.unref?.();
+      }
+    }
     // HomeKit asks for the notification's picture within a second or two of the ring; the
     // intercom's first picture comes about 3 s after it. Hold such requests until it is here,
     // but only if a ring preview can run (it needs the call followed, and a picture to keep),
@@ -788,6 +831,8 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     const v0 = request.video;
     const active: ActiveSession = {
       cleanup: [],
+      unbind: [],
+      p,
       stats: { startedAt: Date.now(), live: false, request: `${v0.width}x${v0.height} ${v0.fps} fps ${v0.max_bit_rate} kbps`, firstPictureAt: 0, unitsToFfmpeg: 0, framesOut: 0, homekitReports: 0, micFrames: 0 },
     };
     this.active.set(sessionID, active);
@@ -795,7 +840,11 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     // Answer the ring and start the intercom's media, if a call is ringing. The Home app gives
     // up on a stream that sends nothing for long, so after liveViewWaitSeconds show the picture.
     let media: MediaSession | null = null;
-    const starting = this.getCall()?.startMedia(this.settings.videoQuality === 'hd');
+    // Views kept open after a ring's call ended are waiting for the panel: join them, rather
+    // than call the panel now (it refuses for about 20 s after a call).
+    // A new ring meanwhile is answered as usual (the waiting views follow it: see ring()).
+    const waiting = this.reconnect !== undefined && !(this.settings.answerMode === 'answer-on-view' && this.getCall()?.ringingCall?.());
+    const starting = waiting ? undefined : this.getCall()?.startMedia(this.settings.videoQuality === 'hd');
     if (starting) {
       let timedOut = false;
       const cap = new Promise<null>((r) =>
@@ -840,17 +889,18 @@ export class DoorbellCamera implements CameraStreamingDelegate {
       active.media = null;
     }
     const v = request.video;
-    media?.markWatched?.(); // a viewer gets this call's live video (counts for unlocking: platform.isUnlockAllowed)
-    this.log.debug(`Doorbell camera: streaming ${v.width}x${v.height} ${v.fps} fps ${v.max_bit_rate} kbps (${media ? 'live from the intercom' : 'still image, no call to show'})`);
+    // Live: the call's video, or (waiting) the last picture until the panel takes a new call.
+    const live = Boolean(media) || (waiting && this.reconnect !== undefined);
+    this.log.debug(`Doorbell camera: streaming ${v.width}x${v.height} ${v.fps} fps ${v.max_bit_rate} kbps (${media ? 'live from the intercom' : live ? 'waiting for the entrance panel to take a new call' : 'still image, no call to show'})`);
 
     const vargs = videoArgs({
       width: v.width, height: v.height, fps: Math.min(v.fps, 16), bitrate: v.max_bit_rate, pt: v.pt, ssrc: p.videoSsrc, srtp: p.videoSrtp,
-      address: p.address, port: p.videoPort, mtu: v.mtu, codec: media ? this.settings.videoCodec : 'libx264', live: Boolean(media),
+      address: p.address, port: p.videoPort, mtu: v.mtu, codec: live ? this.settings.videoCodec : 'libx264', live,
     });
     // ffmpeg reports its progress on stdout: frames encoded and sent to the Home app.
     vargs.unshift('-progress', 'pipe:1');
-    active.stats.live = Boolean(media);
-    if (!media) {
+    active.stats.live = live;
+    if (!live) {
       // No call: loop a still picture. The last visitor's, if recent, so that looking at the
       // camera after a call shows the same picture as its tile (not the idle one).
       const visitor = await this.lastVisitor(v.width);
@@ -894,7 +944,7 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     } else {
       // One recording per call, even when several devices watch it.
       let capture: MediaCapture | undefined;
-      if (this.settings.mediaCaptureDir && !this.captured.has(media)) {
+      if (media && this.settings.mediaCaptureDir && !this.captured.has(media)) {
         this.captured.add(media);
         capture = await this.startCapture();
         if (left()) {
@@ -913,61 +963,32 @@ export class DoorbellCamera implements CameraStreamingDelegate {
       }
       active.video = this.spawnProcess('video', vargs);
       this.watchProgress(active);
-      if (capture) {
+      if (capture && media) {
+        const m = media;
         const onRawVideo = (unit: Buffer) => capture.video.write(unit);
         const onRawAudio = (alaw: Buffer) => capture.audio.write(alaw);
-        media.on('video', onRawVideo);
-        media.on('audio', onRawAudio);
+        m.on('video', onRawVideo);
+        m.on('audio', onRawAudio);
         active.cleanup.push(() => {
-          media?.off('video', onRawVideo);
-          media?.off('audio', onRawAudio);
+          m.off('video', onRawVideo);
+          m.off('audio', onRawAudio);
           capture.close();
         });
         active.capture = capture;
       }
-      this.keyframes.newCall(media);
-      this.feedKeyframes(media);
-      const first = this.keyframes.keyframe(FRESH_KEYFRAME_MS);
-      if (first) {
-        active.video.stdin.write(first);
-      }
-      // Until the stream's parameters (SPS) arrive, ffmpeg can't decode anything and logs
-      // "non-existing PPS": start at the first SPS instead.
-      let decodable = Boolean(first);
-      const viewStart = active.stats.startedAt;
-      if (first) {
-        active.stats.firstPictureAt = viewStart;
-      }
-      const onVideo = (unit: Buffer) => {
-        if (!decodable && nalType(unit) === 7) {
-          decodable = true;
-          active.stats.firstPictureAt = Date.now();
-          this.log.debug(`Doorbell camera: first picture to HomeKit ${((Date.now() - viewStart) / 1000).toFixed(1)} s after the live view started`);
-        }
-        if (decodable) {
-          active.stats.unitsToFfmpeg++;
-          active.video?.stdin.write(unit);
-        }
-      };
-      media.on('video', onVideo);
-      active.cleanup.push(() => media?.off('video', onVideo));
-
       const a = request.audio;
       active.audio = this.spawnProcess('audio', audioArgs({ sampleRate: a.sample_rate, bitrate: a.max_bit_rate, pt: a.pt, ssrc: p.audioSsrc, srtp: p.audioSrtp, address: p.address, port: p.audioPort, gainDb: this.settings.doorVolumeDb }));
-      const onAudio = (alaw: Buffer) => active.audio?.stdin.write(alaw);
-      media.on('audio', onAudio);
-      active.cleanup.push(() => media?.off('audio', onAudio));
-
-      const onEnd = (reason: string) => {
-        this.log.debug(`Doorbell camera: call ended (${reason})`);
+      if (media) {
+        this.attachMedia(sessionID, active, media, true);
+      } else if (this.reconnect) {
+        this.reconnect.views.add(sessionID);
+        this.log.info('Doorbell camera: a live view opened while the entrance panel is still busy after the call: it joins the views waiting for it');
+        this.showHeld();
+      } else {
+        // The wait ended while this view was being set up: nothing live to show.
         this.controller.forceStopStreamingSession(sessionID);
-        void this.stopStream(sessionID, reason);
-      };
-      media.once('end', onEnd);
-      active.cleanup.push(() => media?.off('end', onEnd));
-
-      if (this.settings.talkBack) {
-        this.startTalkBack(active, p, media);
+        await this.stopStream(sessionID, 'the entrance panel did not take a new call');
+        return;
       }
     }
 
@@ -997,6 +1018,250 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     armInactivity();
     socket.bind(p.videoReturnPort);
     active.socket = socket;
+  }
+
+  /**
+   * Shows `media` (a call's live video and sound) in this view, and talk-back to it: at the
+   * start, or when a reconnected call replaces the one the intercom ended (`fresh` false).
+   */
+  private attachMedia(sessionID: string, active: ActiveSession, media: MediaSession, fresh: boolean, early: Buffer[] = []): void {
+    active.media = media;
+    media.markWatched?.(); // a viewer gets this call's live video (counts for unlocking: platform.isUnlockAllowed)
+    // A reconnected call's first keyframe isn't the visitor's picture (they have usually gone in).
+    this.keyframes.newCall(media, fresh || media.isRing);
+    this.feedKeyframes(media);
+    const first = this.keyframes.keyframe(FRESH_KEYFRAME_MS);
+    if (first) {
+      active.video?.stdin.write(first);
+    }
+    // Until the stream's parameters (SPS) arrive, ffmpeg can't decode anything and logs
+    // "non-existing PPS": start at the first SPS instead.
+    let decodable = Boolean(first);
+    const viewStart = active.stats.startedAt;
+    const attachedAt = Date.now();
+    if (first && !active.stats.firstPictureAt) {
+      active.stats.firstPictureAt = viewStart;
+    }
+    const onVideo = (unit: Buffer) => {
+      if (!decodable && nalType(unit) === 7) {
+        decodable = true;
+        if (!active.stats.firstPictureAt) {
+          active.stats.firstPictureAt = Date.now();
+          this.log.debug(`Doorbell camera: first picture to HomeKit ${((Date.now() - viewStart) / 1000).toFixed(1)} s after the live view started`);
+        } else if (!fresh) {
+          this.log.debug(`Doorbell camera: live picture back ${((Date.now() - attachedAt) / 1000).toFixed(1)} s after the new call`);
+        }
+      }
+      if (decodable) {
+        active.stats.unitsToFfmpeg++;
+        active.video?.stdin.write(unit);
+      }
+    };
+    for (const u of early) {
+      onVideo(u); // the call's first units, seen before this view was attached (reconnect)
+    }
+    media.on('video', onVideo);
+    const onAudio = (alaw: Buffer) => active.audio?.stdin.write(alaw);
+    media.on('audio', onAudio);
+    const onEnd = (reason: string) => this.mediaEnded(sessionID, active, media, reason);
+    media.once('end', onEnd);
+    active.unbind.push(() => {
+      media.off('video', onVideo);
+      media.off('audio', onAudio);
+      media.off('end', onEnd);
+    });
+    if (this.settings.talkBack) {
+      this.startTalkBack(active, active.p, media);
+      const talk = active.talk;
+      active.unbind.push(() => {
+        if (talk && talk.exitCode === null) {
+          talk.stdin.destroy();
+          talk.kill('SIGKILL');
+        }
+        if (active.talk === talk) {
+          active.talk = undefined;
+        }
+      });
+    }
+  }
+
+  /** This view's call ended: the view ends too, or (reconnectSeconds) waits for a new call. */
+  private mediaEnded(sessionID: string, active: ActiveSession, media: MediaSession, reason: string): void {
+    if (this.active.get(sessionID) !== active || active.media !== media) {
+      return;
+    }
+    if (this.canReconnect(media, reason)) {
+      for (const u of active.unbind.splice(0)) {
+        u();
+      }
+      active.media = null;
+      const r = this.reconnect ?? this.startReconnect(media.callObject);
+      r.views.add(sessionID);
+      this.showHeld();
+      return;
+    }
+    this.recorder?.releaseHold(media.callObject);
+    this.log.debug(`Doorbell camera: call ended (${reason})`);
+    this.controller.forceStopStreamingSession(sessionID);
+    void this.stopStream(sessionID, reason);
+  }
+
+  /** The intercom ended a ring's call, and the views can call the panel again (reconnectSeconds). */
+  private canReconnect(media: MediaSession, reason: string): boolean {
+    return this.settings.reconnectMs > 0 && reason === 'the intercom ended the call' && media.isRing && Boolean(this.getCall()?.canCallPanel);
+  }
+
+  /**
+   * How long the recorder keeps a ring's clip open when its call ends (recordReconnect): while
+   * live views of that call will wait for a new one. Asked as the call ends, before the views hear of it.
+   */
+  private reconnectHoldFor(call: object): number {
+    if (!this.settings.recordReconnect || this.settings.reconnectMs <= 0 || !this.getCall()?.canCallPanel) {
+      return 0;
+    }
+    const watched = [...this.active.values()].some((a) => a.media && a.media.isRing && a.media.callObject === call);
+    return watched ? this.settings.reconnectMs + this.reconnectTiming.videoWaitMs : 0;
+  }
+
+  private reconnect?: Reconnect;
+  /** Timing of the reconnect after a ring (see RECONNECT_FIRST_MS); shorter in the tests. */
+  reconnectTiming = { firstMs: RECONNECT_FIRST_MS, retryMs: RECONNECT_RETRY_MS, videoWaitMs: RECONNECT_VIDEO_WAIT_MS, heldFrameMs: HELD_FRAME_MS };
+
+  private startReconnect(ringCall: object): Reconnect {
+    const now = Date.now();
+    const first = Math.min(this.reconnectTiming.firstMs, this.settings.reconnectMs);
+    const r: Reconnect = {
+      ringCall,
+      views: new Set(),
+      endedAt: now,
+      deadline: now + this.settings.reconnectMs,
+      attempts: 0,
+      repeat: setInterval(() => this.showHeld(), this.reconnectTiming.heldFrameMs),
+    };
+    r.repeat.unref?.();
+    r.timer = setTimeout(() => void this.tryReconnect(r), first);
+    r.timer.unref?.();
+    this.reconnect = r;
+    this.log.info(`Doorbell camera: the intercom ended the call; the live view stays open on the last picture and calls the entrance panel again in about ${Math.round(first / 1000)} s (it takes a new call about 20 s after one ends)`);
+    return r;
+  }
+
+  /** The last picture again, to the views waiting for a new call. */
+  private showHeld(): void {
+    const frame = this.keyframes.keyframe();
+    if (!frame || !this.reconnect) {
+      return;
+    }
+    for (const id of this.reconnect.views) {
+      const a = this.active.get(id);
+      const v = a?.video;
+      if (a && v && v.exitCode === null && v.stdin.writable !== false) {
+        v.stdin.write(frame);
+        a.stats.firstPictureAt ||= Date.now(); // a view that joined the wait shows the last picture
+      }
+    }
+  }
+
+  private async tryReconnect(r: Reconnect): Promise<void> {
+    if (this.reconnect !== r) {
+      return;
+    }
+    if (r.busy) {
+      r.again = true;
+      return;
+    }
+    r.busy = true;
+    try {
+      await this.reconnectOnce(r);
+    } finally {
+      r.busy = false;
+    }
+    if (this.reconnect !== r) {
+      return;
+    }
+    const again = r.again;
+    r.again = false;
+    if (!again && Date.now() + this.reconnectTiming.retryMs >= r.deadline) {
+      this.giveUpReconnect(r);
+      return;
+    }
+    clearTimeout(r.timer);
+    r.timer = setTimeout(() => void this.tryReconnect(r), again ? 0 : this.reconnectTiming.retryMs);
+    r.timer.unref?.();
+  }
+
+  /** One try at calling the panel again for the waiting views (see tryReconnect). */
+  private async reconnectOnce(r: Reconnect): Promise<void> {
+    if (r.views.size === 0) {
+      this.endReconnect(r);
+      return;
+    }
+    if (Date.now() >= r.deadline) {
+      this.giveUpReconnect(r);
+      return;
+    }
+    r.attempts++;
+    let media: MediaSession | null = null;
+    try {
+      media = (await this.getCall()?.startMedia(this.settings.videoQuality === 'hd')) ?? null;
+    } catch (e) {
+      this.log.debug(`Doorbell camera: reconnect ${r.attempts}: ${(e as Error).message}`);
+    }
+    // The first units are kept (and given to the views and the clip once attached), so the new
+    // call's first keyframe isn't lost while waiting for them.
+    const watch = media && !media.isEnded && this.reconnect === r && r.views.size > 0 ? watchVideo(media, this.reconnectTiming.videoWaitMs) : undefined;
+    const video = watch ? await watch.first : false;
+    const early = watch?.stop() ?? [];
+    const viewers = [...r.views].map((id) => [id, this.active.get(id)] as const).filter((e): e is readonly [string, ActiveSession] => e[1] !== undefined);
+    if (media && video && !media.isEnded && this.reconnect === r && viewers.length > 0) {
+      const continued = Boolean(this.settings.recordReconnect && !media.isRing && this.recorder?.adopt(media.callObject));
+      this.endReconnect(r, continued);
+      const fedBefore = this.fed.has(media);
+      for (const [id, a] of viewers) {
+        this.attachMedia(id, a, media, false, early); // these views get the first units only
+      }
+      for (const u of early) {
+        if (!fedBefore) {
+          this.keyframes.push(u); // the cache's listener was added just now: it missed them
+        }
+        if (continued) {
+          this.recorder?.onCallVideo(media.callObject, u);
+        }
+      }
+      this.log.info(
+        `Doorbell camera: live view back ${Math.round((Date.now() - r.endedAt) / 1000)} s after the call ended (try ${r.attempts}), ` +
+          `${viewers.length} view(s)${continued ? ', recorded as the rest of the ring' : ''}`,
+      );
+      return;
+    }
+    // Our own call nobody took: hung up. A ring is left alone (someone may be answering it).
+    if (media && !media.isEnded && !media.isRing && ![...this.active.values()].some((a) => a.media === media)) {
+      void media.end(video ? 'no viewer' : 'no video after calling the panel again');
+    }
+  }
+
+  /** The wait is over; `adopted`: the clip went on with the new call, else a clip held for it ends. */
+  private endReconnect(r: Reconnect, adopted = false): void {
+    clearTimeout(r.timer);
+    clearInterval(r.repeat);
+    if (this.reconnect === r) {
+      this.reconnect = undefined;
+    }
+    if (!adopted) {
+      this.recorder?.releaseHold(r.ringCall);
+    }
+  }
+
+  private giveUpReconnect(r: Reconnect): void {
+    this.endReconnect(r);
+    const reason = 'the entrance panel did not take a new call in time';
+    this.log.info(`Doorbell camera: ${reason} (${r.attempts} tries in ${Math.round((Date.now() - r.endedAt) / 1000)} s); the live view ends`);
+    for (const id of r.views) {
+      if (this.active.has(id)) {
+        this.controller.forceStopStreamingSession(id);
+        void this.stopStream(id, reason);
+      }
+    }
   }
 
   /** Keeps the call's keyframes for the snapshot and later views: once per call, however many watch it. */
@@ -1137,6 +1402,13 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     }
     this.active.delete(sessionID);
     clearTimeout(active.inactivity);
+    if (this.reconnect?.views.delete(sessionID) && this.reconnect.views.size === 0) {
+      this.log.debug('Doorbell camera: the last waiting live view closed; not calling the panel again');
+      this.endReconnect(this.reconnect);
+    }
+    for (const u of active.unbind.splice(0)) {
+      u();
+    }
     this.log.info(this.summary(active, reason));
     // Live views only: the Home app also asks for still pictures each time it shows the tile.
     if (active.stats.live) {
@@ -1162,4 +1434,31 @@ export class DoorbellCamera implements CameraStreamingDelegate {
       await active.media.end(reason).catch(() => undefined);
     }
   }
+}
+
+/**
+ * Watches `media`'s video: `first` resolves true at its first unit, false if it ends first or
+ * nothing comes within `ms`; `stop` ends the watch and returns the units seen until then.
+ */
+function watchVideo(media: MediaSession, ms: number): { first: Promise<boolean>; stop: () => Buffer[] } {
+  const units: Buffer[] = [];
+  let settle: (ok: boolean) => void = () => undefined;
+  const first = new Promise<boolean>((resolve) => (settle = resolve));
+  const onVideo = (unit: Buffer) => {
+    units.push(unit);
+    settle(true);
+  };
+  const onEnd = () => settle(false);
+  const timer = setTimeout(() => settle(false), ms);
+  media.on('video', onVideo);
+  media.once('end', onEnd);
+  return {
+    first,
+    stop: () => {
+      clearTimeout(timer);
+      media.off('video', onVideo);
+      media.off('end', onEnd);
+      return units;
+    },
+  };
 }

@@ -38,6 +38,10 @@ export const SOURCE_SILENCE_MS = 5_000;
  * preview's (answer, open, media setup and the first packets: about 5-8 s).
  */
 export const RESUME_SILENCE_MS = 15_000;
+/** While a clip waits for the reconnected live view (recordReconnect): its last picture again this often. */
+const HOLD_REPEAT_MS = 1_000;
+/** A live view's own call swapped for a new one (lock's pause, sound): the clip waits this long for it. */
+const SWAP_HOLD_MS = 20_000;
 /** An ended ring can still be fetched by a hub request this long after it ends. */
 const LATE_REQUEST_MS = 15_000;
 /** Motion stays on at least this long, so a short ring isn't missed by the hub. */
@@ -110,7 +114,8 @@ export class RingSource {
   skipped?: { bytes: number; gapMs: number };
 
   constructor(
-    readonly call: object,
+    /** The ring's call; the reconnected view's own call once it continues the clip (recordReconnect). */
+    public call: object,
     first: Buffer[],
     private readonly onEnd: (s: RingSource) => void = () => undefined,
     /** See LEFTOVER_GAP_MS; 0 starts at the first keyframe at once (tests). */
@@ -228,6 +233,26 @@ export class RingSource {
     clearTimeout(this.silenceTimer);
     this.onEnd(this);
     this.afterEnd?.();
+  }
+
+  /** The latest complete keyframe (SPS, PPS and its slices), to show it again during a pause. */
+  latestKeyframeUnits(): Buffer[] {
+    const from = this.keyStarts.at(-1);
+    if (from === undefined) {
+      return [];
+    }
+    const out: Buffer[] = [];
+    for (let i = from; i < this.units.length; i++) {
+      const type = nalType(this.units[i].data);
+      if (type === 6 || type === 9) {
+        continue; // SEI or access unit delimiter between the parameters and the slices
+      }
+      if (type !== 7 && type !== 8 && type !== 5) {
+        break;
+      }
+      out.push(this.units[i].data);
+    }
+    return out.some((u) => nalType(u) === 5) ? out : [];
   }
 
   /** Where the latest keyframe group starts, for a second request that shouldn't replay the ring. */
@@ -655,6 +680,12 @@ export class RingRecorder implements CameraRecordingDelegate {
       this.source.push(unit);
       return;
     }
+    if (this.held && this.source === this.held.source) {
+      // A new ring while the clip waits for the reconnected view: that clip ends here, and the
+      // new ring gets its own.
+      this.unhold();
+      this.endSource();
+    }
     if (!this.recording || this.source) {
       return;
     }
@@ -715,14 +746,109 @@ export class RingRecorder implements CameraRecordingDelegate {
   /** The call is over (the intercom ended it, or it was hung up): so is its recording. */
   onCallEnded(call: object): void {
     this.waiting.delete(call);
-    if (this.source?.call === call) {
-      this.endSource();
+    if (this.source?.call !== call || this.held?.source.call === call) {
+      return; // not the clip's call, or the clip is already waiting past this call's end
     }
+    const holdMs = this.held ? 0 : (this.reconnectHold?.(call) ?? 0);
+    if (holdMs > 0) {
+      this.hold(this.source, holdMs);
+      return;
+    }
+    this.endSource();
+  }
+
+  /**
+   * Asked when a ring's call ends (setting recordReconnect): how long to keep its clip open for
+   * the live view that calls the panel again (0: end the clip now, as before).
+   */
+  reconnectHold?: (call: object) => number;
+  /** The clip kept open after its call ended, waiting for the reconnected view (see hold). */
+  private held?: { source: RingSource; timer: NodeJS.Timeout; repeat: NodeJS.Timeout };
+
+  /**
+   * The ring's call ended but its live views call the panel again (recordReconnect): the clip
+   * stays open for up to `ms`, its last picture shown again every second so the clip keeps
+   * going (as the live views show it), until the reconnected call continues it (adopt) or the
+   * time is up.
+   */
+  private hold(source: RingSource, ms: number, why = "the ring's call ended"): void {
+    this.log.info(`Doorbell camera: ${why}; the recording waits up to ${Math.round(ms / 1000)} s for the live view to come back`);
+    const again = source.latestKeyframeUnits();
+    const repeat = setInterval(() => {
+      for (const u of again) {
+        source.push(u);
+      }
+    }, HOLD_REPEAT_MS);
+    repeat.unref?.();
+    const timer = setTimeout(() => {
+      this.log.info('Doorbell camera: the live view did not come back in time; the recording ends');
+      this.unhold();
+      source.end();
+    }, ms);
+    timer.unref?.();
+    this.held = { source, timer, repeat };
+  }
+
+  private unhold(): void {
+    if (this.held) {
+      clearTimeout(this.held.timer);
+      clearInterval(this.held.repeat);
+      this.held = undefined;
+    }
+  }
+
+  /**
+   * The reconnected view's own call continues the clip kept open by hold (recordReconnect).
+   * False: no clip is waiting (it ended, or a new ring started its own).
+   */
+  adopt(call: object): boolean {
+    const h = this.held;
+    if (!h || h.source.ended || this.source !== h.source) {
+      return false;
+    }
+    this.unhold();
+    h.source.call = call;
+    this.log.info('Doorbell camera: the live view is back; the recording goes on with it');
+    return true;
+  }
+
+  /** A live view swaps the clip's own call for a new one (the lock's pause, the switch to sound): hold the clip across. */
+  callReplacing(old: object): void {
+    if (this.source?.call === old && !this.source.ended && !this.held) {
+      this.hold(this.source, SWAP_HOLD_MS, 'the live view calls the panel again');
+    }
+  }
+
+  /** ...and go on with `next`, or end it (no new call). */
+  callReplaced(old: object, next: object | undefined): void {
+    if (this.held?.source.call !== old) {
+      return;
+    }
+    if (next) {
+      this.adopt(next);
+    } else {
+      this.releaseHold(old);
+    }
+  }
+
+  /** The views of `call` won't reconnect after all (its call ended another way): end a clip held for it. */
+  releaseHold(call: object): void {
+    const h = this.held;
+    if (h && h.source.call === call) {
+      this.unhold();
+      h.source.end();
+    }
+  }
+
+  /** Whether `call` (one of our own calls to the panel) continues the clip being recorded. */
+  recordsOwnCall(call: object): boolean {
+    return this.source?.call === call && !this.source.ended;
   }
 
   /** The connection to the intercom is gone: end any recording. */
   reset(): void {
     this.waiting.clear();
+    this.unhold();
     this.endSource();
   }
 
@@ -745,6 +871,9 @@ export class RingRecorder implements CameraRecordingDelegate {
 
   /** A ring's recording is over: its call ended, its video stopped, or it hit the time limit. */
   private sourceEnded(s: RingSource): void {
+    if (this.held?.source === s) {
+      this.unhold();
+    }
     if (this.source !== s) {
       return;
     }

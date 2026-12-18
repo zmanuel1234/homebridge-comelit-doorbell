@@ -787,3 +787,107 @@ test('recorder: keepRecording\'s stop is called once when that recording ends (2
   assert.strictEqual(stops, 1);
   r.shutdown();
 });
+
+test('recorder: recordReconnect: the clip stays open after its call ends, shows its last picture again, and goes on with the reconnected call (2.11.0)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const { r, motion } = recorder();
+  const ringCall = asCall('ring');
+  const own = asCall('own');
+  r.reconnectHold = (c) => (c === ringCall ? 45_000 : 0);
+  ring(r, ringCall);
+  assert.strictEqual(r.recordsOwnCall(own), false);
+  r.onCallEnded(ringCall);
+  assert.deepStrictEqual(motion, [false, true], 'still recording');
+  t.mock.timers.tick(20_000); // the panel is busy: the last picture again every second keeps the clip going
+  assert.deepStrictEqual(motion, [false, true]);
+  assert.strictEqual(r.adopt(own), true);
+  assert.strictEqual(r.recordsOwnCall(own), true);
+  r.onCallVideo(own, p);
+  t.mock.timers.tick(4_000);
+  assert.deepStrictEqual(motion, [false, true]);
+  r.onCallEnded(own); // the reconnected call ends: so does the clip
+  assert.deepStrictEqual(motion, [false, true, false]);
+  assert.strictEqual(r.recordsOwnCall(own), false);
+  r.shutdown();
+});
+
+test('recorder: recordReconnect: no reconnect in time ends the clip; a new ring meanwhile ends it and records itself; releaseHold ends it (2.11.0)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  {
+    const { r, motion } = recorder();
+    const call = asCall('ring');
+    r.reconnectHold = () => 30_000;
+    ring(r, call);
+    r.onCallEnded(call);
+    t.mock.timers.tick(30_100);
+    assert.deepStrictEqual(motion, [false, true, false], 'ended after the wait');
+    assert.strictEqual(r.adopt(asCall('late')), false);
+    r.shutdown();
+  }
+  {
+    const { r, motion } = recorder();
+    const call = asCall('ring');
+    r.reconnectHold = () => 30_000;
+    ring(r, call);
+    r.onCallEnded(call);
+    t.mock.timers.tick(5_000);
+    ring(r, asCall('second ring'));
+    t.mock.timers.tick(4_000);
+    assert.deepStrictEqual(motion, [false, true, false, true], 'the held clip ended, the new ring records');
+    r.shutdown();
+  }
+  {
+    const { r, motion } = recorder();
+    const call = asCall('ring');
+    r.reconnectHold = () => 30_000;
+    ring(r, call);
+    r.onCallEnded(call);
+    r.releaseHold(call);
+    t.mock.timers.tick(5_000);
+    assert.deepStrictEqual(motion, [false, true, false]);
+    r.shutdown();
+  }
+});
+
+test('recorder: recordReconnect: a second end notice for the held ring does not end the clip (2.11.0 review)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const { r, motion } = recorder();
+  const call = asCall('ring');
+  r.reconnectHold = (c) => (c === call ? 30_000 : 0);
+  ring(r, call);
+  r.onCallEnded(call);
+  r.onCallEnded(call); // activeCall's clean-up
+  assert.deepStrictEqual(motion, [false, true]);
+  assert.strictEqual(r.adopt(asCall('own')), true);
+  r.shutdown();
+});
+
+test('recorder: recordReconnect: a live view swapping its own call (lock pause, sound) keeps the clip; no new call ends it (2.11.0 review)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const { r, motion } = recorder();
+  const ringCall = asCall('ring');
+  const own = asCall('own');
+  const next = asCall('next');
+  r.reconnectHold = (c) => (c === ringCall ? 30_000 : 0);
+  ring(r, ringCall);
+  r.onCallEnded(ringCall);
+  r.adopt(own);
+  r.callReplacing(own);
+  r.onCallEnded(own); // the old call's hang-up
+  assert.deepStrictEqual(motion, [false, true], 'held across the swap');
+  r.callReplaced(own, next);
+  assert.strictEqual(r.recordsOwnCall(next), true, 'goes on with the new call');
+  r.callReplacing(next);
+  r.callReplaced(next, undefined);
+  t.mock.timers.tick(6_000); // motion stays on at least 5 s
+  assert.deepStrictEqual(motion, [false, true, false], 'no new call: the clip ends');
+  r.shutdown();
+});
+
+test('RingSource: the latest keyframe skips SEI and delimiters between the parameters and the slices (2.11.0 review)', () => {
+  const s = new RingSource(asCall('c'), [sps, nal(0x06, 1), pps, nal(0x09, 1), idr(3000)], undefined, 0);
+  s.push(p);
+  const types = s.latestKeyframeUnits().map((u) => u[4] & 0x1f);
+  assert.deepStrictEqual(types, [7, 8, 5]);
+  s.end();
+});

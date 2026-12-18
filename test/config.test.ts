@@ -273,3 +273,20 @@ test('recordAfterOpen: off by default, and a warning without Record rings and th
   // no way to open inside a ring: the lock opens the normal way, and no doctor mode or Next Visitor
   assert.ok(settingsWarnings(resolveSettings({ recordAfterOpen: true, recording: true, camera: true })).some((w) => /only applies when the door opens inside a ring/.test(w)));
 });
+
+test('reconnectSeconds, recordReconnect, duplicateUnlockSeconds: defaults, limits and warning (2.11.0)', () => {
+  const d = resolveSettings({});
+  assert.strictEqual(d.reconnectMs, 45_000);
+  assert.strictEqual(d.recordReconnect, false);
+  assert.strictEqual(d.duplicateUnlockMs, 10_000);
+  assert.strictEqual(resolveSettings({ reconnectSeconds: 0, duplicateUnlockSeconds: '0' }).reconnectMs, 0);
+  assert.strictEqual(resolveSettings({ duplicateUnlockSeconds: '0' }).duplicateUnlockMs, 0);
+  const bad = resolveSettings({ reconnectSeconds: 500, duplicateUnlockSeconds: -1 });
+  assert.strictEqual(bad.reconnectMs, 45_000);
+  assert.strictEqual(bad.duplicateUnlockMs, 10_000);
+  assert.ok(bad.invalid.some((w) => /reconnectSeconds/.test(w)) && bad.invalid.some((w) => /duplicateUnlockSeconds/.test(w)));
+  const warns = (c: Record<string, unknown>) => settingsWarnings(resolveSettings(c)).some((w) => /recordReconnect/.test(w));
+  assert.ok(warns({ recordReconnect: true, recording: true, camera: true }), 'no live view without a ring');
+  assert.ok(!warns({ recordReconnect: true, recording: true, camera: true, liveViewWithoutRing: true }));
+  assert.ok(warns({ recordReconnect: true, recording: true, camera: true, liveViewWithoutRing: true, reconnectSeconds: 0 }));
+});

@@ -181,14 +181,18 @@ export class KeyframeCache {
     }
   }
 
-  /** A call's video starts (the same call can be viewed more than once). */
-  newCall(call: unknown): void {
+  /**
+   * A call's video starts (the same call can be viewed more than once). `visitor` false: its
+   * first keyframe isn't the visitor's picture (a live view reconnected after a ring: by then
+   * the visitor has usually gone in).
+   */
+  newCall(call: unknown, visitor = true): void {
     if (call !== this.call) {
       // A candidate still pending belongs to the previous call: keep it, without counting it as this call's picture.
       this.settle(true);
       this.call = call;
       this.sawKeyframe = false;
-      this.wantVisitor = true;
+      this.wantVisitor = visitor;
       // The previous call's keyframe must not start this call's video: its frames refer to
       // their own keyframe, and decoding them on top of another gives a garbled picture.
       this.idr = undefined;
