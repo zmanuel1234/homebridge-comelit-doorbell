@@ -46,7 +46,7 @@
         "description": "How long the Recent events tab keeps rings, door opens and the rest (at most 2,000 events)."
       },
       "reconnectDelay": {
-        "title": "Reconnect delay (seconds)",
+        "title": "Network: retry after (seconds)",
         "type": "integer",
         "default": 10,
         "minimum": 1,
@@ -54,7 +54,7 @@
         "description": "Wait before reconnecting after the connection drops. If the intercom can't be reached, the wait doubles after each failed attempt."
       },
       "maxReconnectDelay": {
-        "title": "Longest reconnect wait (seconds)",
+        "title": "Network: longest retry wait (seconds)",
         "type": "integer",
         "default": 300,
         "minimum": 1,
@@ -113,12 +113,12 @@
         "description": "Unlock from HomeKit is refused unless a ring happened within this many seconds, or a live view without a ring is showing the entrance (or ended within this many seconds). Automations and Siri can't open a live view, so outside a ring they stay refused. 0 allows unlocking at any time."
       },
       "duplicateUnlockSeconds": {
-        "title": "Ignore repeated unlocks for (seconds)",
+        "title": "Ignore repeated unlocks for (seconds, 0 = off)",
         "type": "integer",
         "default": 10,
         "minimum": 0,
         "maximum": 60,
-        "description": "An unlock from HomeKit this soon after the door opened (from HomeKit, doctor mode or Next Visitor) only shows Unlocked again: no second open is sent. For several phones answering the same visitor, or a second tap while the live view shows nothing yet. Counted once the open (and any extra buzzes) went through; an unconfirmed entrance open doesn't count. 0: every unlock opens."
+        "description": "If HomeKit asks to unlock again this soon after the door opened (several phones answering the same visitor, or a second tap), it only shows Unlocked: nothing is sent. A new ring starts fresh."
       },
       "doorbellTriggerUrl": {
         "title": "Doorbell camera trigger URL",
@@ -264,13 +264,13 @@
             ]
           }
         ],
-        "description": "Off: never take part in the call. Handshake only: reply to the call without answering it, so it doesn't take the call (for testing). Answer when unlocking (from Home): answer the ring, open the door inside the call, then hang up. Answer when viewing (the camera): opening the doorbell camera's live view answers the ring (needs the doorbell camera); unlocking during a ring opens inside the call, answering it first (and hanging up afterwards) if the live view isn't open."
+        "description": "Answer when viewing (recommended with the camera): opening the live view during a ring answers it, and several devices can watch at once. Answer when unlocking: unlocking answers the ring, opens the door and hangs up. Off: never take part in the call. Handshake only: for testing."
       },
       "camera": {
         "title": "Doorbell camera with live video",
         "type": "boolean",
         "default": false,
-        "description": "Adds a HomeKit doorbell camera that shows the intercom's video and audio during a ring, and rings in HomeKit itself (the camera-ffmpeg doorbell is then not needed). Video needs 'Answer when viewing the camera'. Requires ffmpeg with libfdk_aac (ffmpeg-for-homebridge)."
+        "description": "Adds a HomeKit doorbell camera with the intercom's video and sound, which also rings in HomeKit. Ring video needs Answer the ring at Answer when viewing. Needs ffmpeg with libfdk_aac (ffmpeg-for-homebridge)."
       },
       "talkBack": {
         "condition": { "functionBody": "return model.camera === true || model.camera === 'true';" },
@@ -396,7 +396,7 @@
           { "title": "When you talk", "enum": ["talk"] },
           { "title": "Always", "enum": ["always"] }
         ],
-        "description": "Off: video only. When you talk: the view starts silent; turning on the Home app's microphone calls the panel again with sound (the panel only opens the sound when a call starts), so the picture pauses for about 5 s and your first 2 s or so are lost. Always: sound from the start. With sound, the Home app hears the entrance (tap its speaker icon), the door hears you while the microphone is on (needs Talk-back), and the panel's microphone stays open until the view closes (turning the microphone off doesn't close it)."
+        "description": "Off: video only. When you talk: silent until you turn on the Home app's microphone (the picture pauses about 5 s while the sound starts). Always: sound from the start. With sound, the entrance's microphone stays open until the view closes."
       },
       "recording": {
         "condition": { "functionBody": "return model.camera === true || model.camera === 'true';" },
@@ -406,27 +406,27 @@
         "description": "Records each ring, from the intercom's first picture until it stops sending video, as a HomeKit Secure Video clip in the Home app. Needs a home hub, iCloud+, and the camera set to Stream & Allow Recording in the Home app. With Record audio on in the Home app, the clip has the door's sound during the call."
       },
       "reconnectSeconds": {
-        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.liveViewWithoutRing === true || model.liveViewWithoutRing === 'true');" },
-        "title": "Reconnect live views after a ring (seconds)",
+        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.liveViewWithoutRing === true || model.liveViewWithoutRing === 'true') && model.answerMode === 'answer-on-view';" },
+        "title": "Reconnect live views after the call ends (seconds, 0 = off)",
         "type": "integer",
         "default": 45,
         "minimum": 0,
         "maximum": 120,
-        "description": "When the intercom ends a ring's call (about 13 s after the door opens) while live views are open, they stay open on the last picture and the plugin calls the entrance panel again, which takes a new call about 20 s after one ends; every device still watching then gets the live picture back. A live view opened meanwhile joins them. Up to this many seconds after the call ended; under about 25 s does little. Best with Answer the ring at answer-on-view. 0: the live views end with the call."
+        "description": "When the intercom ends a ring's call while you're watching (about 13 s after the door opens), the live view stays on the last picture and comes back by itself once the entrance takes a new call, about 20 s later. Gives up after this many seconds (at least 25)."
       },
       "recordAfterOpen": {
-        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.recording === true || model.recording === 'true');" },
-        "title": "Keep recording after the door opens (experimental)",
+        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.recording === true || model.recording === 'true') && (model.answerMode === 'answer-on-open' || model.answerMode === 'answer-on-view' || model.doctorMode === 'always' || model.doctorMode === 'switch' || model.nextVisitorSwitch === true || model.nextVisitorSwitch === 'true');" },
+        "title": "Recording: keep going after the door opens (experimental)",
         "type": "boolean",
         "default": false,
-        "description": "When the door is opened from HomeKit during a ring with no live view open (the lock with Answer the ring set to answer-on-open or answer-on-view, doctor mode, Next Visitor), keeps the call up so the clip goes on until the intercom ends the call (about 13 s after the open), the video stops, or 60 s, and shows who comes in. Off: the call is hung up after the open and the clip ends there. The entrance panel stays busy for those seconds."
+        "description": "When the door opens during a ring and nobody has the live view open, the clip keeps going until the intercom ends the call (about 13 s later) and shows who comes in. Off: the clip ends at the open."
       },
       "recordReconnect": {
-        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.recording === true || model.recording === 'true') && (model.liveViewWithoutRing === true || model.liveViewWithoutRing === 'true');" },
-        "title": "Record the reconnected live view",
+        "condition": { "functionBody": "return (model.camera === true || model.camera === 'true') && (model.recording === true || model.recording === 'true') && (model.liveViewWithoutRing === true || model.liveViewWithoutRing === 'true') && model.answerMode === 'answer-on-view' && (model.reconnectSeconds === undefined || model.reconnectSeconds === null || model.reconnectSeconds === '' || Number(model.reconnectSeconds) > 0);" },
+        "title": "Recording: include the reconnected live view",
         "type": "boolean",
         "default": false,
-        "description": "With Reconnect live views after a ring: the ring's clip goes on with the reconnected live view, until its last viewer closes it, the panel ends that call, or the clip's 3-minute limit. The wait in between shows the last picture. Off: the clip ends when the ring's call ends."
+        "description": "The ring's clip goes on with the live view that came back (the wait shows the last picture). Off: the clip ends when the intercom ends the ring's call."
       }
     },
     "required": [
@@ -465,21 +465,33 @@
     },
     {
       "type": "fieldset",
-      "title": "Door",
+      "title": "Unlocking",
       "items": [
         "ringWindowSeconds",
         "duplicateUnlockSeconds",
-        "doctorMode",
-        "doctorModeDelaySeconds",
-        "doctorModeMinutes",
-        "doctorModeSensor",
-        "nextVisitorSwitch",
-        "nextVisitorMinutes",
-        "nextVisitorSensor",
-        "offlineSensor",
         "openRepeat",
         "openRepeatSeconds",
         { "key": "actuators", "type": "array", "orderable": false, "buttonText": "Add an actuator", "items": ["actuators[].name", "actuators[].type"] }
+      ]
+    },
+    {
+      "type": "fieldset",
+      "title": "Let visitors in automatically",
+      "items": [
+        "doctorMode",
+        "doctorModeDelaySeconds",
+        "doctorModeMinutes",
+        "nextVisitorSwitch",
+        "nextVisitorMinutes"
+      ]
+    },
+    {
+      "type": "fieldset",
+      "title": "Sensors",
+      "items": [
+        "offlineSensor",
+        "doctorModeSensor",
+        "nextVisitorSensor"
       ]
     },
     {

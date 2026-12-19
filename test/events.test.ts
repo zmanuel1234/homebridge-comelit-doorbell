@@ -282,3 +282,17 @@ test('events: after a Name change, the events kept under the old Name are taken 
   assert.deepStrictEqual(log.list().map((e) => e.kind).sort(), ['ring', 'start']);
   assert.strictEqual(log.adopt(path.join(dir, 'missing.json')), 0);
 });
+
+test("events: an ignored unlock is kept and read back, and isn't counted as the ring's open (2.11.1)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ev-'));
+  const file = path.join(dir, EVENTS_FILE);
+  fs.writeFileSync(file, JSON.stringify([
+    { t: 1_000, kind: 'ring', text: 'Ring' },
+    { t: 5_000, kind: 'ignored', text: "Unlock of 'Entrance' from HomeKit ignored (the door opened 3 s before)" },
+  ]));
+  const back = readEvents(file);
+  assert.deepStrictEqual(back.map((e) => e.kind), ['ring', 'ignored']);
+  const ring = describeEvents(back).find((e) => e.kind === 'ring');
+  assert.strictEqual(ring?.note, 'not opened by Homebridge');
+  fs.rmSync(dir, { recursive: true, force: true });
+});

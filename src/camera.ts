@@ -107,6 +107,8 @@ interface ViewStats {
   /** RTCP packets from the Home app (it sends them while it receives and shows the stream). */
   homekitReports: number;
   micFrames: number;
+  /** For Recent events: what happened when the intercom ended the ring's call (reconnect). */
+  reconnect?: string;
 }
 
 /** Counts RTCP receiver/sender reports in a (S)RTCP datagram. The headers are not encrypted. */
@@ -982,6 +984,7 @@ export class DoorbellCamera implements CameraStreamingDelegate {
         this.attachMedia(sessionID, active, media, true);
       } else if (this.reconnect) {
         this.reconnect.views.add(sessionID);
+        active.stats.reconnect = 'opened while the entrance was busy; it did not answer again';
         this.log.info('Doorbell camera: a live view opened while the entrance panel is still busy after the call: it joins the views waiting for it');
         this.showHeld();
       } else {
@@ -1097,6 +1100,7 @@ export class DoorbellCamera implements CameraStreamingDelegate {
       active.media = null;
       const r = this.reconnect ?? this.startReconnect(media.callObject);
       r.views.add(sessionID);
+      active.stats.reconnect = "call ended; the entrance didn't answer again";
       this.showHeld();
       return;
     }
@@ -1228,8 +1232,12 @@ export class DoorbellCamera implements CameraStreamingDelegate {
           this.recorder?.onCallVideo(media.callObject, u);
         }
       }
+      const back = Math.round((Date.now() - r.endedAt) / 1000);
+      for (const [, a] of viewers) {
+        a.stats.reconnect = `call ended; back after ${back} s`;
+      }
       this.log.info(
-        `Doorbell camera: live view back ${Math.round((Date.now() - r.endedAt) / 1000)} s after the call ended (try ${r.attempts}), ` +
+        `Doorbell camera: live view back ${back} s after the call ended (try ${r.attempts}), ` +
           `${viewers.length} view(s)${continued ? ', recorded as the rest of the ring' : ''}`,
       );
       return;
@@ -1413,7 +1421,8 @@ export class DoorbellCamera implements CameraStreamingDelegate {
     // Live views only: the Home app also asks for still pictures each time it shows the tile.
     if (active.stats.live) {
       const secs = Math.round((Date.now() - active.stats.startedAt) / 1000);
-      this.onEvent('view', active.stats.firstPictureAt ? `Live view, ${secs} s` : `Live view: no video (${reason})`, active.stats.startedAt);
+      const note = active.stats.reconnect ? ` (${active.stats.reconnect})` : '';
+      this.onEvent('view', active.stats.firstPictureAt ? `Live view, ${secs} s${note}` : `Live view: no video (${reason})`, active.stats.startedAt);
     }
     for (const c of active.cleanup) {
       c();

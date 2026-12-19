@@ -34,7 +34,7 @@ const RING_OUTCOME_MS = 120_000;
 /** Writes are grouped: at most one per this long. */
 const SAVE_DELAY_MS = 2_000;
 /** A ring reported again within this long (push and the ViP channel can both report one) is the same ring. */
-const SAME_RING_MS = 5_000;
+export const SAME_RING_MS = 5_000;
 
 /** Error texts can name the intercom's address (host:port): kept out of the history. */
 function plain(text: string): string {
@@ -50,6 +50,7 @@ export type EventKind =
   | 'actuator' // an actuator shown as a switch or light, pressed (not a door: not counted as an open)
   | 'open-failed'
   | 'refused' // an unlock HomeKit asked for and the plugin refused
+  | 'ignored' // an unlock soon after the door opened: nothing sent (duplicateUnlockSeconds)
   | 'view' // a live view
   | 'mode'; // doctor mode or Next Visitor turned on or off
 
@@ -62,7 +63,7 @@ export interface RecentEvent {
   note?: string;
 }
 
-const KINDS: readonly EventKind[] = ['start', 'connected', 'disconnected', 'ring', 'open', 'actuator', 'open-failed', 'refused', 'view', 'mode'];
+const KINDS: readonly EventKind[] = ['start', 'connected', 'disconnected', 'ring', 'open', 'actuator', 'open-failed', 'refused', 'ignored', 'view', 'mode'];
 
 function valid(e: unknown): e is RecentEvent {
   const x = e as RecentEvent;

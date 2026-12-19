@@ -147,6 +147,8 @@ export interface Settings {
    * for up to this long after the call ended (needs live view without a ring). 0: the views end.
    */
   reconnectMs: number;
+  /** reconnectSeconds is in the config (not the default): warn if it can't work. */
+  explicitReconnect: boolean;
   /** Record that reconnected view as the rest of the ring's clip (setting recordReconnect). */
   recordReconnect: boolean;
   /**
@@ -326,7 +328,8 @@ export function resolveSettings(c: ComelitPlatformConfig): Settings {
     liveViewSound: liveViewSound(),
     recording: bool('recording', false),
     recordAfterOpen: bool('recordAfterOpen', false),
-    reconnectMs: num('reconnectSeconds', 45, (n) => Number.isInteger(n) && n >= 0 && n <= 120) * 1000,
+    explicitReconnect: c.reconnectSeconds !== undefined && c.reconnectSeconds !== '',
+    reconnectMs: minReconnect(num('reconnectSeconds', 45, (n) => Number.isInteger(n) && n >= 0 && n <= 120), invalid) * 1000,
     recordReconnect: bool('recordReconnect', false),
     duplicateUnlockMs: num('duplicateUnlockSeconds', 10, (n) => Number.isInteger(n) && n >= 0 && n <= 60) * 1000,
     doorVolumeDb: num('doorVolume', 12, (n) => n >= 0 && n <= 24),
@@ -337,6 +340,19 @@ export function resolveSettings(c: ComelitPlatformConfig): Settings {
     lastVisitorMs: num('lastVisitorMinutes', 5, (n) => n >= 0 && n <= 1440) * 60_000,
     invalid,
   };
+}
+
+/**
+ * The panel takes no new call for about 20 s after one ends: a reconnect window shorter than
+ * MIN_RECONNECT_S could never succeed, so 1 to 24 become MIN_RECONNECT_S (0 stays off).
+ */
+const MIN_RECONNECT_S = 25;
+function minReconnect(n: number, invalid: string[]): number {
+  if (n > 0 && n < MIN_RECONNECT_S) {
+    invalid.push(`reconnectSeconds: ${n} is too short (the entrance panel takes no new call for about 20 s), using ${MIN_RECONNECT_S}`);
+    return MIN_RECONNECT_S;
+  }
+  return n;
 }
 
 /**
@@ -373,13 +389,16 @@ export function settingsWarnings(s: Settings): string[] {
     w.push("Recording (HomeKit Secure Video) needs 'Listen for rings' (enableNotifications); without rings nothing is recorded.");
   }
   if (s.recordAfterOpen && !(s.recording && s.camera)) {
-    w.push("'Keep recording after the door opens' (recordAfterOpen) needs 'Record rings' (recording) and the doorbell camera; it does nothing without them.");
+    w.push("'Recording: keep going after the door opens' (recordAfterOpen) needs 'Record rings' (recording) and the doorbell camera; it does nothing without them.");
   }
   if (s.recordAfterOpen && s.recording && s.camera && s.doctorMode === 'off' && !s.nextVisitorSwitch && (s.answerMode === 'off' || s.answerMode === 'handshake')) {
-    w.push("'Keep recording after the door opens' (recordAfterOpen) only applies when the door opens inside a ring: the lock does that with 'Answer the ring' at answer-on-open or answer-on-view, and doctor mode and Next Visitor always do; with neither, it does nothing.");
+    w.push("'Recording: keep going after the door opens' (recordAfterOpen) only applies when the door opens inside a ring: the lock does that with 'Answer the ring' at answer-on-open or answer-on-view, and doctor mode and Next Visitor always do; with neither, it does nothing.");
   }
-  if (s.recordReconnect && !(s.recording && s.camera && s.liveViewWithoutRing && s.reconnectMs > 0)) {
-    w.push("'Record the reconnected view' (recordReconnect) needs 'Record rings' (recording), the doorbell camera, 'Live view without a ring' (liveViewWithoutRing) and 'Reconnect live views after a ring' (reconnectSeconds) above 0; it does nothing without them.");
+  if (s.recordReconnect && !(s.recording && s.camera && s.liveViewWithoutRing && s.reconnectMs > 0 && s.answerMode === 'answer-on-view')) {
+    w.push("'Recording: include the reconnected live view' (recordReconnect) needs 'Record rings' (recording), the doorbell camera, 'Live view without a ring' (liveViewWithoutRing), 'Answer the ring' at answer-on-view and 'Reconnect live views' (reconnectSeconds) above 0; it does nothing without them.");
+  }
+  if (s.explicitReconnect && s.reconnectMs > 0 && s.camera && s.liveViewWithoutRing && s.answerMode !== 'answer-on-view') {
+    w.push("'Reconnect live views' (reconnectSeconds) only works with 'Answer the ring' at answer-on-view (in the other modes a live view never shares the ring's call); it does nothing now. Switch 'Answer the ring' to answer-on-view, or remove reconnectSeconds in the plugin's JSON config (the settings page hides it in this mode).");
   }
   if (s.doctorModeSensor && s.doctorMode !== 'switch') {
     w.push("The Doctor Mode sensor (doctorModeSensor) needs doctorMode 'switch'; it is not added.");

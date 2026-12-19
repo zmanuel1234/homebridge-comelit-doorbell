@@ -18,6 +18,8 @@ export class LockAccessory {
   private relockTimer?: NodeJS.Timeout;
   /** When this door last opened (from HomeKit, doctor mode or Next Visitor): see duplicateUnlockMs. */
   private openedAt = Number.NEGATIVE_INFINITY;
+  /** The ring that open belonged to (platform.ringStart when it started): a later ring is another visitor. */
+  private openedRing = 0;
 
   constructor(
     private readonly platform: ComelitIntercomPlatform,
@@ -86,10 +88,11 @@ export class LockAccessory {
     }
     const window = this.platform.settings.duplicateUnlockMs;
     const since = Date.now() - this.openedAt;
-    if (window > 0 && since < window) {
+    // A new ring since the open started is another visitor (or the inner door): never ignored.
+    if (window > 0 && since < window && this.platform.ringStart <= this.openedRing) {
       // Several devices (or repeated taps) unlocking the same visitor: the door is open already.
       this.platform.log.info(`Door '${this.door.name}': unlock ignored, it opened ${(since / 1000).toFixed(1)} s ago (Ignore repeated unlocks for ${window / 1000} s)`);
-      this.platform.events.add('open', `Unlock of '${this.door.name}' from HomeKit ignored: it opened ${Math.round(since / 1000)} s before`);
+      this.platform.events.add('ignored', `Unlock of '${this.door.name}' from HomeKit ignored (the door opened ${Math.round(since / 1000)} s before)`);
       this.showOpened(true);
       return;
     }
@@ -108,6 +111,7 @@ export class LockAccessory {
     }
     if (!repeat) {
       this.openedAt = Date.now();
+      this.openedRing = this.platform.ringStart;
     }
     clearTimeout(this.relockTimer);
     this.lockState = Characteristic.LockCurrentState.UNSECURED;
@@ -127,6 +131,7 @@ export class LockAccessory {
       this.service.updateCharacteristic(Characteristic.LockTargetState, Characteristic.LockTargetState.SECURED);
     };
     this.opening = true;
+    const ring = this.platform.ringStart; // the ring this open is for (a ring during it is another)
     clearTimeout(this.relockTimer); // an earlier open's relock must not show Locked during this one
     // Shown as Unlocked at once: the intercom confirms an open only by not refusing it, which
     // takes a few seconds (and longer when the call must be answered first). A refusal or a
@@ -139,6 +144,7 @@ export class LockAccessory {
         // Opened (or an actuator, which never confirms): the window for repeated unlocks starts
         // here, after any extra buzzes. An unconfirmed open of a door may not have opened it.
         this.openedAt = Date.now();
+        this.openedRing = ring;
       }
       if (result.confirmed) {
         this.platform.log.info(`Door '${this.door.name}' opened`);

@@ -1151,3 +1151,58 @@ test('duplicateUnlockSeconds: an unconfirmed open of a door does not start the w
   await new Promise((r) => setImmediate(r));
   assert.strictEqual(opens, 2, 'not confirmed: a second try goes through');
 });
+
+test('duplicateUnlockSeconds: a new ring after the open starts fresh (another visitor); the ignored unlock is its own event (2.11.1)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { p } = platform({ ringWindowSeconds: 0, duplicateUnlockSeconds: 10 });
+  const lock = lockOf(p);
+  let opens = 0;
+  p.openDoor = async () => { opens++; return { confirmed: true }; };
+  const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(4_000);
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 1, 'same visitor: ignored');
+  const ignored = p.events.list().filter((e) => e.kind === 'ignored');
+  assert.strictEqual(ignored.length, 1);
+  assert.match(ignored[0].text, /ignored \(the door opened 4 s before\)/);
+  t.mock.timers.tick(2_000);
+  p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' }); // another ring
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 2, 'a new ring: opens');
+});
+
+test('duplicateUnlockSeconds: the same ring reported again (push, INVITE, alerting) does not reopen the window; a ring during the open does (2.11.1 review)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { p } = platform({ ringWindowSeconds: 0, duplicateUnlockSeconds: 10 });
+  const lock = lockOf(p);
+  let opens = 0;
+  let finish: (r: { confirmed: boolean }) => void = () => undefined;
+  p.openDoor = () => { opens++; return new Promise((r) => (finish = r)); };
+  const target = lock.service.getCharacteristic(p.Characteristic.LockTargetState);
+  const ring = () => p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
+  ring();
+  target.set(0);
+  t.mock.timers.tick(1_000);
+  finish({ confirmed: true });
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(2_000);
+  ring(); // the same ring, reported again 3 s after it started
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 1, 'same ring: ignored');
+  // A second visitor rings while an open is still on its way (extra buzzes)
+  t.mock.timers.tick(20_000);
+  target.set(0);
+  t.mock.timers.tick(6_000);
+  ring(); // another visitor, during this open
+  finish({ confirmed: true });
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 2);
+  target.set(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(opens, 3, 'the ring during the open is another visitor: opens');
+});
