@@ -2,6 +2,7 @@ import type { API, Characteristic, DynamicPlatformPlugin, Logging, PlatformAcces
 import { CameraAccessory } from './accessories/cameraAccessory.js';
 import { DoctorModeSwitch } from './accessories/doctorModeSwitch.js';
 import { NextVisitorSwitch } from './accessories/nextVisitorSwitch.js';
+import { autoOpenAfterDelay, autoOpenAtRing, stillArmed, unlockAllowed, useNextVisitor } from './doorRules.js';
 import { OfflineSensor } from './accessories/offlineSensor.js';
 import { DoorbellAccessory } from './accessories/doorbellAccessory.js';
 import { ActuatorSwitchAccessory } from './accessories/actuatorSwitch.js';
@@ -58,6 +59,8 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
   private failures = 0;
   private shuttingDown = false;
   private doctorPending = false;
+  /** The ring (its start) doctor mode or Next Visitor last opened the door for: the same ring reported again isn't opened twice. */
+  private autoOpenRing = -1;
   private doctorSwitch?: DoctorModeSwitch;
   private nextVisitor?: NextVisitorSwitch;
   /** Doors and cameras the accessories were last built from, to skip rebuilding them on every reconnect. */
@@ -232,12 +235,8 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
    * refused outside a ring. 0: at any time.
    */
   isUnlockAllowed(): boolean {
-    const windowMs = this.settings.ringWindowMs;
-    if (windowMs === 0 || Date.now() - this.lastRingAt <= windowMs) {
-      return true;
-    }
     const call = this.callHandler;
-    return Boolean(call && (call.liveViewShowing?.() || (call.liveViewEndedAt > 0 && Date.now() - call.liveViewEndedAt <= windowMs)));
+    return unlockAllowed(this.settings.ringWindowMs, Date.now(), this.lastRingAt, Boolean(call?.liveViewShowing?.()), call?.liveViewEndedAt ?? 0);
   }
 
   // ─── Connection lifecycle ──────────────────────────────────────────────────
@@ -686,7 +685,9 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
     this.log.debug(`Event: ${event.eventType} from ${event.aptAddress}`);
     if (event.eventType === 'doorbell_ring') {
       this.lastRingAt = Date.now();
-      if (this.lastRingAt - this.ringStartAt >= SAME_RING_MS) {
+      // A new ring, or the clock was set back (then too: never taken as the earlier ring reported again).
+      const sinceStart = this.lastRingAt - this.ringStartAt;
+      if (sinceStart >= SAME_RING_MS || sinceStart < 0) {
         this.ringStartAt = this.lastRingAt;
       }
       this.events.add('ring', 'Ring');
@@ -715,33 +716,38 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
     const doctor = this.doctorModeActive();
     // Whether the Next Visitor switch was on at the ring: only then can this ring use it up.
     const next = this.nextVisitorActive();
-    if ((!doctor && !next) || this.doctorPending) {
-      return;
-    }
     const label = doctor && next ? 'Doctor mode and Next visitor' : doctor ? 'Doctor mode' : 'Next visitor';
     // The first door: an entrance door, else an actuator shown as a lock (never a light).
     const door = this.deviceConfig?.doors.find((d) => this.actuatorType(d) === 'lock');
-    if (!door) {
+    const start = autoOpenAtRing(doctor, next, this.doctorPending, this.autoOpenRing === this.ringStartAt, door !== undefined);
+    if (start === 'noDoor') {
       this.log.warn(`${label}: no door to open`);
+    }
+    if (start === 'done') {
+      this.log.debug(`${label}: the door was already opened for this ring`);
+    }
+    if (start !== 'open' || !door) {
       return;
     }
     this.doctorPending = true;
     const delay = this.settings.doctorModeDelayMs;
     this.log.info(`${label}: opening '${door.name}' in ${delay / 1000} s`);
-    setTimeout(() => void this.openArmed(door, label, doctor, next), delay);
+    const ring = this.ringStartAt;
+    setTimeout(() => void this.openArmed(door, label, doctor, next, ring), delay);
   }
 
   /** The delayed open of doctorOpen(). Catches its own errors. */
-  private async openArmed(door: Door, label: string, doctor: boolean, next: boolean): Promise<void> {
+  private async openArmed(door: Door, label: string, doctor: boolean, next: boolean, ring: number): Promise<void> {
     // The switch that armed this open is still on (it can be turned off up to the open itself).
-    const armed = () => (doctor && this.doctorModeActive()) || (next && this.nextVisitorActive());
+    const armed = () => stillArmed(doctor, next, this.doctorModeActive(), this.nextVisitorActive());
     try {
-      if (!armed()) {
+      const call = this.callHandler;
+      const go = autoOpenAfterDelay(armed(), Boolean(call?.ringingCall()));
+      if (go === 'cancelled') {
         this.log.info(`${label}: the switch was turned off before the door opened; not opening`);
         return;
       }
-      const call = this.callHandler;
-      if (!call?.ringingCall()) {
+      if (go === 'noCall' || !call) {
         // No ring to open in (it ended, or only our own live view call is up): not opening.
         this.log.info(`${label}: the call is over (answered elsewhere or hung up); not opening`);
         return;
@@ -756,11 +762,14 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
         return;
       }
       if (result) {
+        // Only when the door opened: a try that found no call, was cancelled or was refused is tried again by the next
+        // report of the same ring.
+        this.autoOpenRing = ring;
         this.log.info(`${label}: door '${door.name}' opened`);
         this.events.add('open', `Door '${door.name}' opened by ${label === 'Doctor mode' ? 'Doctor Mode' : 'Next Visitor'}`);
         [...this.lockAccessories.values()][0]?.showOpened();
         void this.extraBuzzes(door, label, started);
-        if (next && this.nextVisitorActive()) {
+        if (useNextVisitor(true, next, this.nextVisitorActive())) {
           this.nextVisitor?.used();
         }
       } else {

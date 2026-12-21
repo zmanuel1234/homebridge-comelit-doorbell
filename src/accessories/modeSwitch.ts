@@ -1,5 +1,6 @@
 import type { PlatformAccessory, Service } from 'homebridge';
 import type { ComelitIntercomPlatform } from '../platform.js';
+import { switchAtRestart } from '../doorRules.js';
 
 export interface ModeSwitchOptions {
   /** Log label, e.g. 'Doctor mode'. */
@@ -58,20 +59,21 @@ export class ModeSwitch {
     // After a restart (or an update that added the time limit): still on until its time limit,
     // or off if that has passed.
     if (this.on) {
-      const until = Number(accessory.context.until);
-      if (opts.limitMs <= 0) {
+      // On at a restart: its time limit goes on from where it was (never longer than the configured limit, which may
+      // have been lowered, or the clock was behind); on with no time limit saved yet, a full limit starts now.
+      const now = Date.now();
+      const at = switchAtRestart(Number(accessory.context.until), opts.limitMs, now);
+      if (at.kind === 'noLimit') {
         if (accessory.context.until !== undefined) {
           delete accessory.context.until;
           platform.api.updatePlatformAccessories([accessory]);
         }
-      } else if (!Number.isFinite(until) || until <= 0) {
-        // On, but with no time limit yet: it starts now.
-        accessory.context.until = Date.now() + opts.limitMs;
-        platform.api.updatePlatformAccessories([accessory]);
-        this.schedule(opts.limitMs);
-      } else if (until > Date.now()) {
-        // Never longer than the configured limit (it may have been lowered, or the clock was behind).
-        this.schedule(Math.min(until - Date.now(), opts.limitMs));
+      } else if (at.kind === 'remain') {
+        if (at.newUntil) {
+          accessory.context.until = now + at.ms;
+          platform.api.updatePlatformAccessories([accessory]);
+        }
+        this.schedule(at.ms);
       } else {
         this.turnOff('its time limit passed during a restart');
       }
