@@ -10,11 +10,11 @@ When the door may open (the HomeKit lock, doctor mode, the Next Visitor switch) 
 
 ## What is proved (Lean)
 
-Each is a function in `src/doorRules.ts` that the platform or the lock calls, written again in Lean and proved there; the vectors check the two agree (every combination of the on/off inputs, and the times around each edge).
+Each is a function in `src/doorRules.ts` that the platform or the lock calls, written again in Lean and proved there; the vectors check the two agree (every combination of the on/off inputs, and the times around each edge); `proofs/check.sh` also refuses any proof that rests on more than Lean's standard axioms (no `sorry`, no `native_decide`).
 
 - **The HomeKit lock** (`unlockAllowed`) opens exactly when the unlock window is 0 ("at any time"), or a ring was within the window, or a live view without a ring shows the entrance, or one ended within the window. With a window set and no ring or live view in it, Siri and automations are refused.
 - **Ignore repeated unlocks** (`repeatedUnlock`): an unlock is only ignored within the window after an open, and never when there was a new ring since that open started (another visitor).
-- **A ring starts an automatic open** (`autoOpenAtRing`) exactly when doctor mode or Next Visitor is on, no earlier open is under way, the door wasn't already opened for this ring, and there is a door. The same ring reported again (push, the call, alerting) never opens the door twice.
+- **A ring starts an automatic open** (`autoOpenAtRing`) exactly when doctor mode or Next Visitor is on, no earlier open is under way, the door wasn't already opened for this ring, and there is a door. Given that the plugin tells it correctly whether a report is the same ring (reports within 5 s of its start, as before) and whether a call is ringing, the same ring never opens the door twice; those two are worked out by the plugin and covered by the tests, not the proofs.
 - **No open without permission** (`stillArmed`, `autoOpenAfterDelay`): an automatic open needs a switch that was on at the ring and is still on at the open, and a call still ringing to this apartment. A switch turned on only after the ring doesn't count; turning the switch off before the open cancels it.
 - **Next Visitor lets in one visitor** (`useNextVisitor`): it is used up only by an open it armed, and once off (with doctor mode off) the next ring opens nothing.
 - **Time limits across a restart** (`switchAtRestart`): a switch never stays on past the end of its time limit, nor for longer than the limit; it turns off at a restart only when the limit has passed.

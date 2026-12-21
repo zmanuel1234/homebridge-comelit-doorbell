@@ -88,9 +88,10 @@ export class LockAccessory {
       return; // an open is already on its way
     }
     const window = this.platform.settings.duplicateUnlockMs;
-    const since = Date.now() - this.openedAt;
+    const now = Date.now();
+    const since = now - this.openedAt;
     // A new ring since the open started is another visitor (or the inner door): never ignored.
-    if (repeatedUnlock(window, Date.now(), this.openedAt, this.platform.ringStart, this.openedRing)) {
+    if (repeatedUnlock(window, now, this.openedAt, this.platform.ringStart, this.openedRing)) {
       // Several devices (or repeated taps) unlocking the same visitor: the door is open already.
       this.platform.log.info(`Door '${this.door.name}': unlock ignored, it opened ${(since / 1000).toFixed(1)} s ago (Ignore repeated unlocks for ${window / 1000} s)`);
       this.platform.events.add('ignored', `Unlock of '${this.door.name}' from HomeKit ignored (the door opened ${Math.round(since / 1000)} s before)`);

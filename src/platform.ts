@@ -685,7 +685,9 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
     this.log.debug(`Event: ${event.eventType} from ${event.aptAddress}`);
     if (event.eventType === 'doorbell_ring') {
       this.lastRingAt = Date.now();
-      if (this.lastRingAt - this.ringStartAt >= SAME_RING_MS) {
+      // A new ring, or the clock was set back (then too: never taken as the earlier ring reported again).
+      const sinceStart = this.lastRingAt - this.ringStartAt;
+      if (sinceStart >= SAME_RING_MS || sinceStart < 0) {
         this.ringStartAt = this.lastRingAt;
       }
       this.events.add('ring', 'Ring');
@@ -720,6 +722,9 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
     const start = autoOpenAtRing(doctor, next, this.doctorPending, this.autoOpenRing === this.ringStartAt, door !== undefined);
     if (start === 'noDoor') {
       this.log.warn(`${label}: no door to open`);
+    }
+    if (start === 'done') {
+      this.log.debug(`${label}: the door was already opened for this ring`);
     }
     if (start !== 'open' || !door) {
       return;
@@ -757,6 +762,8 @@ export class ComelitIntercomPlatform implements DynamicPlatformPlugin {
         return;
       }
       if (result) {
+        // Only when the door opened: a try that found no call, was cancelled or was refused is tried again by the next
+        // report of the same ring.
         this.autoOpenRing = ring;
         this.log.info(`${label}: door '${door.name}' opened`);
         this.events.add('open', `Door '${door.name}' opened by ${label === 'Doctor mode' ? 'Doctor Mode' : 'Next Visitor'}`);

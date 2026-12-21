@@ -31,10 +31,10 @@ type Ev =
 
 const eventArb: fc.Arbitrary<Ev> = fc.oneof(
   { weight: 5, arbitrary: fc.oneof(fc.integer({ min: 0, max: 3 * SEC }), fc.integer({ min: 4 * SEC, max: 8 * SEC }), fc.integer({ min: 0, max: 60 * SEC })).map((ms): Ev => ({ kind: 'wait', ms })) },
-  { weight: 3, arbitrary: fc.constant<Ev>({ kind: 'ring' }) },
+  { weight: 5, arbitrary: fc.constant<Ev>({ kind: 'ring' }) },
   { weight: 1, arbitrary: fc.constant<Ev>({ kind: 'callEnds' }) },
-  { weight: 2, arbitrary: fc.boolean().map((on): Ev => ({ kind: 'doctor', on })) },
-  { weight: 2, arbitrary: fc.boolean().map((on): Ev => ({ kind: 'next', on })) },
+  { weight: 3, arbitrary: fc.boolean().map((on): Ev => ({ kind: 'doctor', on })) },
+  { weight: 3, arbitrary: fc.boolean().map((on): Ev => ({ kind: 'next', on })) },
   { weight: 4, arbitrary: fc.constant<Ev>({ kind: 'unlock' }) },
   { weight: 1, arbitrary: fc.boolean().map((on): Ev => ({ kind: 'liveView', on })) },
   { weight: 1, arbitrary: fc.boolean().map((on): Ev => ({ kind: 'failing', on })) },
@@ -92,7 +92,7 @@ test('door properties: every open had permission, Next Visitor lets in one visit
       fc.constantFrom(0, 30, 180),
       fc.constantFrom(0, 10),
       fc.integer({ min: 0, max: 3 * SEC }),
-      fc.array(eventArb, { minLength: 1, maxLength: 50 }),
+      fc.array(eventArb, { minLength: 15, maxLength: 60, size: 'max' }),
       async (doctorMode, delayS, windowS, repeatS, answerMs, events) => {
         mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
         try {

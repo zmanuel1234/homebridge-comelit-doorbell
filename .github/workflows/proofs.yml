@@ -27,17 +27,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1       # v7.0.1
         with:
           persist-credentials: false
+      - name: Lean release, cached by its SHA-256
+        id: lean-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lean-release
+          key: lean-${{ hashFiles('proofs/door/lean-release.sha256') }}
       - name: Lean (official release, checked)
         run: |
           version=$(sed 's/.*:v//' proofs/door/lean-toolchain)
           file="lean-${version}-linux.tar.zst"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" "https://github.com/leanprover/lean4/releases/download/v${version}/${file}"
-          got=$(sha256sum "$RUNNER_TEMP/$file" | cut -d' ' -f1)
+          mkdir -p "$RUNNER_TEMP/lean-release"
+          if [ ! -f "$RUNNER_TEMP/lean-release/$file" ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/lean-release/$file" "https://github.com/leanprover/lean4/releases/download/v${version}/${file}"
+          fi
+          # Checked every time, from the cache too.
+          got=$(sha256sum "$RUNNER_TEMP/lean-release/$file" | cut -d' ' -f1)
           want=$(cut -d' ' -f1 proofs/door/lean-release.sha256)
           if [ "$got" != "$want" ]; then echo "::error::$file has SHA-256 $got, not $want (proofs/door/lean-release.sha256)"; exit 1; fi
           mkdir -p "$RUNNER_TEMP/lean"
-          tar --zstd -xf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/lean" --strip-components=1
+          tar --zstd -xf "$RUNNER_TEMP/lean-release/$file" -C "$RUNNER_TEMP/lean" --strip-components=1
           echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - if: steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9      # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lean-release
+          key: lean-${{ hashFiles('proofs/door/lean-release.sha256') }}
       - run: lean --version
       - name: Proofs, and the vectors the TypeScript is tested against
         run: proofs/check.sh

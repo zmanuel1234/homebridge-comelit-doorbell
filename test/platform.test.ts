@@ -397,6 +397,54 @@ test('doctor mode: the same ring reported again after the door opened is not ope
   assert.strictEqual(opened.length, 2, 'a new ring opens again');
 });
 
+test('doctor mode: after the clock was set back, a ring is a new ring and opens (2.11.2 review)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
+  const { p, opened } = doctor({ doctorMode: 'always' });
+  const ring = async () => {
+    p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
+    t.mock.timers.tick(10);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  };
+  await ring();
+  assert.strictEqual(opened.length, 1);
+  t.mock.timers.setTime(1_800_000_000_000 - 3_600_000 + 60_000); // the clock set back an hour, a minute later
+  await ring();
+  assert.strictEqual(opened.length, 2, 'the new ring opens');
+});
+
+test('doctor mode: a new ring that came while an earlier open was under way opens on its next report (2.11.2 review)', async () => {
+  const { p, opened } = doctor({ doctorMode: 'always' });
+  let release = (): void => {};
+  const answered = new Promise<void>((r) => (release = r));
+  p.callHandler.openInCall = async (door: { name: string }) => {
+    await answered;
+    opened.push([door.name, true]);
+    return { confirmed: true };
+  };
+  const report = async () => {
+    p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
+    await new Promise((r) => setTimeout(r, 20));
+  };
+  await report(); // ring 1: its open waits for the answer
+  internals<{ ringStartAt: number }>(p).ringStartAt -= 10_000; // so the next report is a new ring
+  await report(); // ring 2, while ring 1's open is under way: ignored for now
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(opened.length, 1, "ring 1's open");
+  await report(); // ring 2 reported again
+  assert.strictEqual(opened.length, 2, 'ring 2 opens on its next report');
+});
+
+test('doctor mode / Next Visitor: only the switch that was on at the ring counts: Next Visitor turned off and doctor mode turned on during the delay opens nothing (2.11.2 review)', async () => {
+  const { p, opened } = doctor({ doctorMode: 'switch', nextVisitorSwitch: true, doctorModeDelaySeconds: 0.05 });
+  nextOn(p).set(true);
+  p.onEvent({ eventType: 'doorbell_ring', aptAddress: 'SB000002' });
+  nextOn(p).set(false);
+  p.doctorSwitch.accessory.context.on = true;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepStrictEqual(opened, []);
+});
+
 test('doctor mode: a report of the ring that came before the call could be opened is tried again by the next report (2.11.2)', async () => {
   const { p, opened, ring } = doctor({ doctorMode: 'always' });
   p.callHandler.ringingCall = () => undefined; // the push came first: no ringing call yet

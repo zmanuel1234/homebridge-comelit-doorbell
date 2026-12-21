@@ -13,7 +13,7 @@ def bools : List Bool := [false, true]
 
 def main : IO Unit := do
   -- now 100000; windows 0, 60000; times around the window's edge; live view ended 0 = never
-  for w in [(0 : Int), 60000] do
+  for w in [(0 : Int), 60000, 200000] do
     for r in [(0 : Int), 39999, 40000, 40001, 100000] do
       for live in bools do
         for e in [(0 : Int), 39999, 40000, 99000] do
