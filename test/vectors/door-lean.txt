@@ -1,0 +1,185 @@
+unlock 0 0 0 0 1
+unlock 0 0 0 39999 1
+unlock 0 0 0 40000 1
+unlock 0 0 0 99000 1
+unlock 0 0 1 0 1
+unlock 0 0 1 39999 1
+unlock 0 0 1 40000 1
+unlock 0 0 1 99000 1
+unlock 0 39999 0 0 1
+unlock 0 39999 0 39999 1
+unlock 0 39999 0 40000 1
+unlock 0 39999 0 99000 1
+unlock 0 39999 1 0 1
+unlock 0 39999 1 39999 1
+unlock 0 39999 1 40000 1
+unlock 0 39999 1 99000 1
+unlock 0 40000 0 0 1
+unlock 0 40000 0 39999 1
+unlock 0 40000 0 40000 1
+unlock 0 40000 0 99000 1
+unlock 0 40000 1 0 1
+unlock 0 40000 1 39999 1
+unlock 0 40000 1 40000 1
+unlock 0 40000 1 99000 1
+unlock 0 40001 0 0 1
+unlock 0 40001 0 39999 1
+unlock 0 40001 0 40000 1
+unlock 0 40001 0 99000 1
+unlock 0 40001 1 0 1
+unlock 0 40001 1 39999 1
+unlock 0 40001 1 40000 1
+unlock 0 40001 1 99000 1
+unlock 0 100000 0 0 1
+unlock 0 100000 0 39999 1
+unlock 0 100000 0 40000 1
+unlock 0 100000 0 99000 1
+unlock 0 100000 1 0 1
+unlock 0 100000 1 39999 1
+unlock 0 100000 1 40000 1
+unlock 0 100000 1 99000 1
+unlock 60000 0 0 0 0
+unlock 60000 0 0 39999 0
+unlock 60000 0 0 40000 1
+unlock 60000 0 0 99000 1
+unlock 60000 0 1 0 1
+unlock 60000 0 1 39999 1
+unlock 60000 0 1 40000 1
+unlock 60000 0 1 99000 1
+unlock 60000 39999 0 0 0
+unlock 60000 39999 0 39999 0
+unlock 60000 39999 0 40000 1
+unlock 60000 39999 0 99000 1
+unlock 60000 39999 1 0 1
+unlock 60000 39999 1 39999 1
+unlock 60000 39999 1 40000 1
+unlock 60000 39999 1 99000 1
+unlock 60000 40000 0 0 1
+unlock 60000 40000 0 39999 1
+unlock 60000 40000 0 40000 1
+unlock 60000 40000 0 99000 1
+unlock 60000 40000 1 0 1
+unlock 60000 40000 1 39999 1
+unlock 60000 40000 1 40000 1
+unlock 60000 40000 1 99000 1
+unlock 60000 40001 0 0 1
+unlock 60000 40001 0 39999 1
+unlock 60000 40001 0 40000 1
+unlock 60000 40001 0 99000 1
+unlock 60000 40001 1 0 1
+unlock 60000 40001 1 39999 1
+unlock 60000 40001 1 40000 1
+unlock 60000 40001 1 99000 1
+unlock 60000 100000 0 0 1
+unlock 60000 100000 0 39999 1
+unlock 60000 100000 0 40000 1
+unlock 60000 100000 0 99000 1
+unlock 60000 100000 1 0 1
+unlock 60000 100000 1 39999 1
+unlock 60000 100000 1 40000 1
+unlock 60000 100000 1 99000 1
+repeat 0 69999 10 0
+repeat 0 69999 20 0
+repeat 0 69999 30 0
+repeat 0 70000 10 0
+repeat 0 70000 20 0
+repeat 0 70000 30 0
+repeat 0 70001 10 0
+repeat 0 70001 20 0
+repeat 0 70001 30 0
+repeat 0 100000 10 0
+repeat 0 100000 20 0
+repeat 0 100000 30 0
+repeat 30000 69999 10 0
+repeat 30000 69999 20 0
+repeat 30000 69999 30 0
+repeat 30000 70000 10 0
+repeat 30000 70000 20 0
+repeat 30000 70000 30 0
+repeat 30000 70001 10 1
+repeat 30000 70001 20 1
+repeat 30000 70001 30 0
+repeat 30000 100000 10 1
+repeat 30000 100000 20 1
+repeat 30000 100000 30 0
+atring 0 0 0 0 0 1
+atring 0 0 0 1 0 1
+armed 0 0 0 0 0
+atring 0 0 0 0 1 1
+atring 0 0 0 1 1 1
+armed 0 0 0 1 0
+atring 0 0 1 0 0 1
+atring 0 0 1 1 0 1
+armed 0 0 1 0 0
+atring 0 0 1 0 1 1
+atring 0 0 1 1 1 1
+armed 0 0 1 1 0
+atring 0 1 0 0 0 4
+atring 0 1 0 1 0 3
+armed 0 1 0 0 0
+atring 0 1 0 0 1 0
+atring 0 1 0 1 1 3
+armed 0 1 0 1 1
+atring 0 1 1 0 0 2
+atring 0 1 1 1 0 2
+armed 0 1 1 0 0
+atring 0 1 1 0 1 2
+atring 0 1 1 1 1 2
+armed 0 1 1 1 1
+atring 1 0 0 0 0 4
+atring 1 0 0 1 0 3
+armed 1 0 0 0 0
+atring 1 0 0 0 1 0
+atring 1 0 0 1 1 3
+armed 1 0 0 1 0
+atring 1 0 1 0 0 2
+atring 1 0 1 1 0 2
+armed 1 0 1 0 1
+atring 1 0 1 0 1 2
+atring 1 0 1 1 1 2
+armed 1 0 1 1 1
+atring 1 1 0 0 0 4
+atring 1 1 0 1 0 3
+armed 1 1 0 0 0
+atring 1 1 0 0 1 0
+atring 1 1 0 1 1 3
+armed 1 1 0 1 1
+atring 1 1 1 0 0 2
+atring 1 1 1 1 0 2
+armed 1 1 1 0 1
+atring 1 1 1 0 1 2
+atring 1 1 1 1 1 2
+armed 1 1 1 1 1
+delay 0 0 1
+usenext 0 0 0 0
+usenext 0 0 1 0
+delay 0 1 1
+usenext 0 1 0 0
+usenext 0 1 1 0
+delay 1 0 2
+usenext 1 0 0 0
+usenext 1 0 1 0
+delay 1 1 0
+usenext 1 1 0 0
+usenext 1 1 1 1
+restart -1 0 noLimit
+restart -1 60000 remain 60000 1
+restart -1 7200000 remain 7200000 1
+restart 0 0 noLimit
+restart 0 60000 remain 60000 1
+restart 0 7200000 remain 7200000 1
+restart 50000 0 noLimit
+restart 50000 60000 off
+restart 50000 7200000 off
+restart 100000 0 noLimit
+restart 100000 60000 off
+restart 100000 7200000 off
+restart 100001 0 noLimit
+restart 100001 60000 remain 1 0
+restart 100001 7200000 remain 1 0
+restart 130000 0 noLimit
+restart 130000 60000 remain 30000 0
+restart 130000 7200000 remain 30000 0
+restart 500000 0 noLimit
+restart 500000 60000 remain 60000 0
+restart 500000 7200000 remain 400000 0

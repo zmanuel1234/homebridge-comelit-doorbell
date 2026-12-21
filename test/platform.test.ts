@@ -381,8 +381,30 @@ test('next visitor: the log says which switch opened the door (review)', async (
   assert.ok(lines.some((l) => l.startsWith("Next visitor: opening 'Entrance lock'")), lines.join('\n'));
   p.doctorSwitch.accessory.context.on = true;
   nextOn(p).set(true);
+  // Another ring, not the first one reported again (the door was opened for that one: 2.11.2).
+  internals<{ ringStartAt: number }>(p).ringStartAt -= 10_000;
   await ring();
   assert.ok(lines.some((l) => l.startsWith("Doctor mode and Next visitor: opening")), lines.join('\n'));
+});
+
+test('doctor mode: the same ring reported again after the door opened is not opened twice; a new ring is (2.11.2)', async () => {
+  const { p, opened, ring } = doctor({ doctorMode: 'always' });
+  await ring();
+  await ring(); // the same ring reported again (push, the call, alerting), after the open finished
+  assert.strictEqual(opened.length, 1, 'one open for the ring');
+  internals<{ ringStartAt: number }>(p).ringStartAt -= 10_000; // a later ring
+  await ring();
+  assert.strictEqual(opened.length, 2, 'a new ring opens again');
+});
+
+test('doctor mode: a report of the ring that came before the call could be opened is tried again by the next report (2.11.2)', async () => {
+  const { p, opened, ring } = doctor({ doctorMode: 'always' });
+  p.callHandler.ringingCall = () => undefined; // the push came first: no ringing call yet
+  await ring();
+  assert.strictEqual(opened.length, 0);
+  p.callHandler.ringingCall = () => ({}); // the call's own report
+  await ring();
+  assert.strictEqual(opened.length, 1);
 });
 
 // ─── 2.2.0 review ───

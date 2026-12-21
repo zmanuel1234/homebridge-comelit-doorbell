@@ -1,7 +1,7 @@
 {
   "name": "homebridge-comelit-doorbell",
   "displayName": "Comelit Doorbell",
-  "version": "2.11.1",
+  "version": "2.11.2-beta.1",
   "description": "Comelit ViP intercoms (6701W/6741W Mini) in HomeKit: a video doorbell with live video, talk-back, ring pictures and HomeKit Secure Video recording, plus door unlock from Home, Siri or Apple Watch. Fully local.",
   "author": "Manuel Zamfir",
   "contributors": [
@@ -78,6 +78,7 @@
   "devDependencies": {
     "@types/node": "^22.20.5",
     "ajv": "8.20.0",
+    "fast-check": "5.0.1",
     "homebridge": "^2.5.0",
     "nodemon": "^3.1.14",
     "oxlint": "1.98.0",
