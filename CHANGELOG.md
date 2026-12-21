@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.11.2-beta.1 - 2026-12-21
+## 2.11.2 - 2026-12-21
 
 Proofs and property tests of when the door may open, and one fix they found.
 
