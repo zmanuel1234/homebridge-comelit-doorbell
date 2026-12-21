@@ -10,6 +10,11 @@ import { SAME_RING_MS } from '../src/events.js';
 import { fakeApi, quietLog, testPlatform, type TestDeviceConfig, type TestPlatform } from './helpers.js';
 
 const RUNS = Number(process.env.PROPERTY_RUNS ?? 1000);
+// Cases the Proofs workflow and a long run found (2.11.2): Next Visitor turned on again during a ring that doctor mode opened.
+const FOUND: unknown[] = [
+  ['switch', 4, 0, 0, 1001, [{ kind: 'next', on: true }, { kind: 'ring' }, { kind: 'wait', ms: 5000 }, { kind: 'ring' }, { kind: 'wait', ms: 1 }, { kind: 'doctor', on: true }, { kind: 'ring' }, { kind: 'next', on: true }, { kind: 'wait', ms: 0 }, { kind: 'unlock' }, { kind: 'wait', ms: 5001 }, { kind: 'unlock' }, { kind: 'doctor', on: false }, { kind: 'liveView', on: false }, { kind: 'ring' }, { kind: 'unlock' }, { kind: 'unlock' }, { kind: 'ring' }, { kind: 'ring' }, { kind: 'liveView', on: false }, { kind: 'doctor', on: false }, { kind: 'next', on: false }, { kind: 'next', on: false }]],
+  ['always', 0, 0, 0, 0, [{ kind: 'next', on: true }, { kind: 'ring' }, { kind: 'callEnds' }, { kind: 'wait', ms: 1 }, { kind: 'next', on: false }, { kind: 'ring' }, { kind: 'next', on: false }, { kind: 'ring' }, { kind: 'next', on: true }, { kind: 'wait', ms: 0 }, { kind: 'wait', ms: 1 }, { kind: 'ring' }, { kind: 'doctor', on: false }, { kind: 'liveView', on: false }, { kind: 'ring' }, { kind: 'ring' }, { kind: 'ring' }]],
+];
 const SEC = 1000;
 const T0 = 1_800_000_000_000;
 const deviceConfig: TestDeviceConfig = { aptAddress: 'SB000002', aptSubaddress: 3, doors: [{ index: 0, name: 'Entrance lock', aptAddress: 'SB100001', outputIndex: 1, isActuator: false }], cameras: [] };
@@ -180,8 +185,12 @@ test('door properties: every open had permission, Next Visitor lets in one visit
               lockOpenedAt = o.at;
               lockOpenedRing = ringStart;
               assert.ok(s.ringing, 'opened inside a ringing call');
-              // One visitor: Next Visitor is off once it let someone in (it was on at that ring and at the open).
-              if (rings[ok].next && o.next) assert.strictEqual(nextNow(), false, 'Next Visitor used up');
+              // One visitor: Next Visitor is off once it let someone in. Only when it alone could have armed the open: no
+              // report of that ring (the platform takes the switches at the report that started the open) had doctor mode
+              // on with doctor mode still on at the open; else doctor mode opened, and a Next Visitor turned on since stays on.
+              const episode = rings.filter((r) => r.start === rings[ok].start && r.at <= o.at);
+              const doctorCould = episode.some((r) => r.doctor) && o.doctor;
+              if (!doctorCould && rings[ok].next && o.next) assert.strictEqual(nextNow(), false, 'Next Visitor used up');
             }
             // An allowed, not repeated unlock opens (unless the command fails).
             if (unlockExpected === 'open' && !s.failing) assert.ok(s.opens.slice(seen).some((o) => o.how === 'lock'), 'an allowed unlock opens the door');
@@ -193,7 +202,7 @@ test('door properties: every open had permission, Next Visitor lets in one visit
         }
       },
     ),
-    { numRuns: RUNS },
+    { numRuns: RUNS, examples: FOUND as never },
   );
 });
 
