@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.11.4 - 2027-01-02
+
+No change to how the plugin works.
+
+- README: the **Certified by Homebridge** badge, which shows the plugin's current status by itself, replaces the old Verified badge.
+
 ## 2.11.3 - 2027-01-02
 
 No change to how the plugin works: two fixes for Homebridge's certification checks.
