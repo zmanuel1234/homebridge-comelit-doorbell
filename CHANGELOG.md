@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.11.3 - 2027-01-02
+
+No change to how the plugin works: two fixes for Homebridge's certification checks.
+
+- **Settings screen:** the actuator list's required fields (name and "Show as") are now given as a `required` list on the actuator, as JSON Schema asks, instead of `"required": true` on each field. The form works as before.
+- **Wording:** the README, the settings page and a code comment no longer call the code you activate the Comelit app with an "activation code", which Homebridge's check reads as a licence key. The setup steps are the same.
+
 ## 2.11.2 - 2026-12-21
 
 Proofs and property tests of when the door may open, and one fix they found.

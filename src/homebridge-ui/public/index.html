@@ -488,7 +488,7 @@
     });
 
     // Token from a backup: the intercom's web page, Backup/Restore, gives a .tar.gz; its users
-    // with a token are listed (no activation codes or emails), and Use this fills in the token
+    // with a token are listed (no codes for activating the app, no emails), and Use this fills in the token
     // and user row.
     $('readBackup').addEventListener('click', () => $('backupFile').click());
     $('backupFile').addEventListener('change', async () => {
