@@ -153,7 +153,7 @@
         "items": {
           "type": "object",
           "properties": {
-            "name": { "title": "Actuator name (as on the intercom)", "type": "string", "required": true },
+            "name": { "title": "Actuator name (as on the intercom)", "type": "string" },
             "type": {
               "title": "Show as",
               "type": "string",
@@ -161,10 +161,10 @@
                 { "title": "Switch", "enum": ["switch"] },
                 { "title": "Light (Siri's \"turn on the lights\" presses it too)", "enum": ["light"] },
                 { "title": "Lock (default)", "enum": ["lock"] }
-              ],
-              "required": true
+              ]
             }
-          }
+          },
+          "required": ["name", "type"]
         }
       },
       "doctorModeMinutes": {

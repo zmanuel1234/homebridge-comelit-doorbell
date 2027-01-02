@@ -3,7 +3,7 @@
  * backup is a .tar.gz archive whose etc/comelit/users.cfg is itself gzipped. Each user is a
  * line like `mspUsersMap.0.<row> = 4:2:1 5:2:2 6:4:"iPhone" ... 9:4:"<token>" ...`:
  * field 6 is the description, 9 the token, 5 the status (2: activated). The archive also holds
- * activation codes and email addresses: they are never returned.
+ * each user's code for activating the Comelit app, and email addresses: they are never returned.
  */
 import { gunzipSync } from 'node:zlib';
 
